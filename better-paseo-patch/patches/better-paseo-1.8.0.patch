@@ -363,6 +363,82 @@ index c624bcf3..2db0e2e3 100644
        if (width === 0) return input;
        return `${text.slice(0, start)}${delimiterFor(width, rowCells(line))}`;
      }
+diff --git a/client/components/reply-block-menu.tsx b/client/components/reply-block-menu.tsx
+index 662b264..08ce027 100644
+--- a/client/components/reply-block-menu.tsx
++++ b/client/components/reply-block-menu.tsx
+@@ -11,6 +11,7 @@ import { MENU, type MenuItem, type MenuSection } from "../ui/menu/cascade-menu";
+ import { PointMenu } from "../ui/menu/point-menu";
+ import { TasksTypography } from "../tasks/typography";
+ import { useCopy } from "../ui/use-copy";
++import { copyImage } from "../ui/element-image";
+ import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+ import type { PluginIcon } from "@getpaseo/plugin/client";
+ import { useEnhancerPreferences } from "../preferences";
+@@ -40,6 +41,7 @@ export function replyBlockCopy(markdown: string, codexDirectives: boolean): { te
+  */
+ export function replyBlockMenu(input: {
+   language: SettingsLanguagePreference;
++  copyImage?: () => void;
+   /** The live selection under the click, if any. */
+   selection: SelectionMenuTarget | null;
+   /** Plain visible text for non-Markdown blocks; overrides `markdown` when set. */
+@@ -67,7 +69,8 @@ export function replyBlockMenu(input: {
+     ], selection.translate ? [{ key: "block-menu-translate", leading: mark(TRANSLATE_ICON), label: label("Translate selected"), onSelect: selection.translate }] : []);
+   }
+   const copy = input.plainText !== undefined ? { text: input.plainText } : replyBlockCopy(input.markdown, input.codexDirectives);
+-  if (!copy.text.trim()) return [];
++  const hasText = copy.text.trim() !== "";
++  if (!hasText && !input.copyImage) return [];
+   const state = input.translation;
+   const translate: MenuItem[] = [];
+   if (state) {
+@@ -79,12 +82,14 @@ export function replyBlockMenu(input: {
+         : retry ? { key: "block-menu-translate", icon: "RotateCw", label: label("Retry"), onSelect: state.toggle }
+           : { key: "block-menu-translate", leading: mark(TRANSLATE_ICON), label: label("Translate"), onSelect: state.toggle });
+   }
+-  return sections([
+-    { key: "block-menu-copy", icon: "Copy", label: label("Copy"), onSelect: () => actions.copy(copy.text) },
+-    { key: "block-menu-quote", icon: "TextQuote", label: label("Quote"), onSelect: () => {
+-      if (actions.quote(copy.text)) actions.quoted(); else actions.quoteFallback(copy.text);
+-    } },
+-  ], translate);
++  const copyItem: MenuItem = {
++    key: "block-menu-copy", icon: "Copy", label: label("Copy"),
++    onSelect: input.copyImage ?? (() => actions.copy(copy.text)),
++  };
++  const quoteItem: MenuItem = { key: "block-menu-quote", icon: "TextQuote", label: label("Quote"), onSelect: () => {
++    if (actions.quote(copy.text)) actions.quoted(); else actions.quoteFallback(copy.text);
++  } };
++  return sections(hasText ? [copyItem, quoteItem] : [copyItem], translate);
+ }
+
+ /**
+@@ -93,6 +98,7 @@ export function replyBlockMenu(input: {
+  */
+ export function ReplyBlockMenu(props: {
+   point: { x: number; y: number };
++  image?: HTMLImageElement | null;
+   selection: SelectionMenuTarget | null;
+   /** Plain visible text for non-Markdown blocks; overrides `markdown` when set. */
+   plainText?: string;
+@@ -108,9 +114,16 @@ export function ReplyBlockMenu(props: {
+   const toast = useToast();
+   const { language } = useEnhancerPreferences();
+   const theme = props.tokens.hostTheme;
++  const image = props.image;
+   const sections = replyBlockMenu({
+     language, selection: props.selection, plainText: props.plainText, markdown: props.markdown, codexDirectives: props.codexDirectives, translation: props.translation,
+     iconColor: theme.colors.foregroundMuted,
++    copyImage: image ? () => {
++      void copyImage(image).then(
++        () => toast.show(toolbarLabel("Copied", language)),
++        () => toast.error(toolbarLabel("Couldn't copy", language)),
++      );
++    } : undefined,
+     actions: {
+       copy: (text) => { void copy(text, { feedback: "toast", label: "Copy" }); },
+       quote: (snippet) => insertIntoComposer(snippet, props.element, false),
 diff --git a/client/components/turn-footer.tsx b/client/components/turn-footer.tsx
 index e7d9fed0..e02d81c6 100644
 --- a/client/components/turn-footer.tsx
@@ -407,10 +483,42 @@ index e7d9fed0..e02d81c6 100644
  
    if (hosted && !(translation && canTranslate) && !modelName && startedAt == null) return null;
 diff --git a/client/live-renderers.tsx b/client/live-renderers.tsx
-index 604e4a73..747e8feb 100644
+index 604e4a7..13a53df 100644
 --- a/client/live-renderers.tsx
 +++ b/client/live-renderers.tsx
-@@ -653,7 +653,7 @@ function AssistantBlockRenderer({ item, theme, layout, agentId, timestamp, inlin
+@@ -25,6 +25,7 @@ import { surfaceProps } from "./components/view-props";
+ import { selectionMenuTarget, useSelectionActions } from "./components/selection-actions";
+ import { ReplyBlockMenu, replyBlockCopy } from "./components/reply-block-menu";
+ import { useBlockContextMenu } from "./components/use-block-context-menu";
++import { timelineImageAtPoint } from "./web";
+ import { TurnUsageRow, type TurnUsage } from "./components/user-message";
+ import { NoticeCallout } from "./components/notice-callout";
+ import { useEnhancerPreferences } from "./preferences";
+@@ -602,10 +603,11 @@ function InlineReplyBlock({ state, replyKey, theme, tokens: given, compact, text
+   // last sharing the translate button's state.
+   const rootRef = useRef<View>(null);
+   const [menu, closeMenu] = useBlockContextMenu(rootRef, (point) => {
+-    const selection = selectionMenuTarget(point);
+-    return selection || replyBlockCopy(text, codexDirectives).text.trim() ? { selection } : null;
++    const image = timelineImageAtPoint(rootRef.current, point);
++    const selection = image ? null : selectionMenuTarget(point);
++    return image || selection || replyBlockCopy(text, codexDirectives).text.trim() ? { image, selection } : null;
+   });
+-  const menuTarget = menu ? menu.data.selection ? "selection" : "block" : null;
++  const menuTarget = menu ? menu.data.selection ? "selection" : menu.data.image ? "image" : "block" : null;
+   // The slot is positioned in the content's own box, so a status notice above
+   // the content does not shift it, and that box spans the gutter so the slot
+   // lands beside the text instead of over its last column.
+@@ -618,7 +620,7 @@ function InlineReplyBlock({ state, replyKey, theme, tokens: given, compact, text
+         style={{ position: "absolute", left: -BLOCK_MENU_HIGHLIGHT_OUTSET, right: gutter - BLOCK_MENU_HIGHLIGHT_OUTSET, top: gap + leadingRuleOffset - BLOCK_MENU_HIGHLIGHT_OUTSET, bottom: -BLOCK_MENU_HIGHLIGHT_OUTSET,
+           borderRadius: radiusV2.block, backgroundColor: tokens.textSelection }} /> : null}
+       <View style={loading ? { opacity: 0.55 } : undefined}>{children(openingRuleMargin)}</View>
+-      {menu ? <ReplyBlockMenu point={menu.point} selection={menu.data.selection} markdown={text} codexDirectives={codexDirectives}
++      {menu ? <ReplyBlockMenu point={menu.point} selection={menu.data.selection} image={menu.data.image} markdown={text} codexDirectives={codexDirectives}
+         translation={enabled ? state : null} element={rootRef.current as unknown as Element | null} tokens={tokens} onClose={closeMenu} /> : null}
+       {enabled ? <View testID="reply-translation-slot" {...focusProps} style={{ position: "absolute", right: 0, top, opacity: showTranslateSlot ? 1 : 0 }} pointerEvents={showTranslateSlot ? "auto" : "none"}>
+         <InlineTranslateButton state={state} theme={theme} testID="reply-translate" timeline alignRight />
+@@ -653,7 +655,7 @@ function AssistantBlockRenderer({ item, theme, layout, agentId, timestamp, inlin
      {probe.node}
      <PreferenceSyncSlot />
      <SelectionTranslationScope agentId={agentId} kind="assistant_message" streaming={item.data.phase === "streaming"}>
@@ -419,7 +527,7 @@ index 604e4a73..747e8feb 100644
          compact={layout.compact} firstBlock={item.data.blockIndex === 0} openingRuleMargin={openingRuleMargin} onRevealPath={onRevealPath}
          listContinuation={item.data.listContinuation} imagePaths={imagePaths}
          probeId={`assistant:${timestamp.getTime()}:${item.data.blockIndex}`} />}</InlineReplyBlock>
-@@ -767,7 +767,7 @@ function LiveAssistantMessageRenderer({
+@@ -767,7 +769,7 @@ function LiveAssistantMessageRenderer({
          <SystemCard envelope={envelope} tokens={tokens} compact={layout.compact} />
        ) : (
          <SelectionTranslationScope agentId={agentId} kind="assistant_message" streaming={streaming}>
@@ -428,7 +536,7 @@ index 604e4a73..747e8feb 100644
              text={translated ?? revealed}
              firstBlock={wholeTranslated !== null || item.data.blockIndex === undefined || item.data.blockIndex === 0}
              openingRuleMargin={openingRuleMargin}
-@@ -947,7 +947,9 @@ const TurnFooter = memo(function TurnFooter({
+@@ -947,7 +949,9 @@ const TurnFooter = memo(function TurnFooter({
    const timing = useTurnFooter(paseo, agentId, at.getTime(), text, running, streaming);
    if (!timing) return null;
    return <CompletedReplyFooter agentId={agentId} replyAt={at.getTime()} text={text} theme={theme} at={new Date(timing.completedAt)} tokens={tokens}
@@ -439,7 +547,7 @@ index 604e4a73..747e8feb 100644
  });
  
  /**
-@@ -967,7 +969,7 @@ function hostFooterSpace(takenBack: number): { spaceAbove: number } {
+@@ -967,7 +971,7 @@ function hostFooterSpace(takenBack: number): { spaceAbove: number } {
  /** The host's footer hangs under a later row of the turn: nothing to take back. */
  const HOST_FOOTER_ELSEWHERE = { spaceAbove: 0 };
  
@@ -448,7 +556,7 @@ index 604e4a73..747e8feb 100644
    agentId: string;
    /** The reply row's timestamp, which its split rows share. */
    replyAt: number;
-@@ -986,6 +988,7 @@ function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compa
+@@ -986,6 +990,7 @@ function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compa
     */
    hostFooterBelow: boolean;
    takenBack: number;
@@ -456,7 +564,7 @@ index 604e4a73..747e8feb 100644
  }) {
    const agentName = useAgent(agentId, (agent) => agent.provider);
    const workspaceId = useAgent(agentId, (agent) => agent.workspaceId);
-@@ -999,6 +1002,7 @@ function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compa
+@@ -999,6 +1004,7 @@ function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compa
    return <AssistantFooter translation={translation} text={text} at={at} agentName={agentName} modelId={modelId} modelName={model.modelName}
      thinkingLabel={model.thinkingLabel}
      durationMs={durationMs} startedAt={startedAt} usage={usage} tokens={tokens} compact={compact}
@@ -505,6 +613,50 @@ index 17bc29a9..f310bc4c 100644
        let at = next.get(footer.at);
        if (!at) next.set(footer.at, at = new Map());
        at.set(footer.text, value);
+diff --git a/client/ui/element-image.ts b/client/ui/element-image.ts
+index 88b5614..4fb060b 100644
+--- a/client/ui/element-image.ts
++++ b/client/ui/element-image.ts
+@@ -49,9 +49,26 @@ export function imageScale(width: number, height: number, requested: number): nu
+  * promise, so the write starts inside the click's user activation and the
+  * rendering finishes after it.
+  */
+-export async function copyElementImage(element: HTMLElement, options: ImageOptions): Promise<void> {
++export function copyElementImage(element: HTMLElement, options: ImageOptions): Promise<void> {
++  return writeImagePng(() => renderElementPng(element, options));
++}
++
++export function copyImage(image: HTMLImageElement): Promise<void> {
++  return writeImagePng(async () => {
++    await image.decode();
++    const canvas = image.ownerDocument.createElement("canvas");
++    canvas.width = image.naturalWidth;
++    canvas.height = image.naturalHeight;
++    const context = canvas.getContext("2d");
++    if (!context) throw new Error("No 2D canvas");
++    context.drawImage(image, 0, 0);
++    return canvasPng(canvas);
++  });
++}
++
++async function writeImagePng(render: () => Promise<Blob>): Promise<void> {
+   if (!canCopyImage()) throw new Error("Image copy is unavailable");
+-  await navigator.clipboard.write([new ClipboardItem({ "image/png": renderElementPng(element, options) })]);
++  await navigator.clipboard.write([new ClipboardItem({ "image/png": render() })]);
+ }
+
+ export async function renderElementPng(element: HTMLElement, options: ImageOptions): Promise<Blob> {
+@@ -97,6 +114,10 @@ export async function renderElementPng(element: HTMLElement, options: ImageOptio
+   context.shadowBlur = 12 * scale;
+   context.shadowOffsetY = 4 * scale;
+   context.drawImage(image, padding, padding, width, height);
++  return canvasPng(canvas);
++}
++
++function canvasPng(canvas: HTMLCanvasElement): Promise<Blob> {
+   return new Promise((resolve, reject) => {
+     canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("The canvas gave no PNG"))), "image/png");
+   });
 diff --git a/client/ui/prose-text.tsx b/client/ui/prose-text.tsx
 index af54b0e2..049642d1 100644
 --- a/client/ui/prose-text.tsx
@@ -521,7 +673,7 @@ index af54b0e2..049642d1 100644
    // UITextView starts on the system background, black in dark mode, and the
    // root only repaints when its fill prop changes: give it one, as
 diff --git a/client/web.ts b/client/web.ts
-index 6657db69..6d0c66c4 100644
+index 6657db6..3912932 100644
 --- a/client/web.ts
 +++ b/client/web.ts
 @@ -7,9 +7,24 @@ import {
@@ -550,6 +702,22 @@ index 6657db69..6d0c66c4 100644
  /** Device-only plugin preferences; these never pass through the daemon's settings API. */
  export function readDevicePreference(key: string): string | null {
    if (Platform.OS !== "web") throw new Error("Web device storage called on native");
+@@ -28,6 +43,15 @@ export function webLayoutWidth(node: unknown): number {
+   return Number.parseFloat(getComputedStyle(node as HTMLElement).width);
+ }
+
++export function timelineImageAtPoint(node: unknown, point: { x: number; y: number }): HTMLImageElement | null {
++  if (Platform.OS !== "web" || !node) return null;
++  const root = node as HTMLElement;
++  const hit = root.ownerDocument?.elementFromPoint(point.x, point.y);
++  const wrapper = hit?.closest('[data-testid="timeline-image-wrapper"]');
++  if (!wrapper || !root.contains(wrapper)) return null;
++  return wrapper.querySelector<HTMLImageElement>('[data-testid="timeline-image-frame"] img');
++}
++
+ /** Composite board navigation takes DOM focus off the previously clicked card. */
+ export function focusTaskBoard(node: unknown): void {
+   if (Platform.OS !== "web") return;
 diff --git a/index.client.tsx b/index.client.tsx
 index 414025cf..b31bca8f 100644
 --- a/index.client.tsx
