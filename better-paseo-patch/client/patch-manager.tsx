@@ -7,7 +7,7 @@ import { checkPatches, runPatch } from "../shared/patches-rpc";
 const changes = [
   { title: "LaTeX 公式渲染", detail: "支持已完成回复的行内、块级和表格公式。" },
   { title: "回复底栏间距", detail: "在回复底栏与下一条提问之间留出空间。" },
-  { title: "增强提问气泡", detail: "保留 Paseo 原生图片和附件预览。" },
+  { title: "增强提问气泡", detail: "桌面端和网页端常驻操作栏，有记录时显示 Token 明细，并保留原生附件预览。" },
   { title: "回复图片复制", detail: "桌面端和网页端右键复制图片，可粘贴为 PNG。" },
 ];
 const status = {

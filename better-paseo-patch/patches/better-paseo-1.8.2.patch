@@ -1,0 +1,1152 @@
+diff --git a/client/components/native-prompt-details.ts b/client/components/native-prompt-details.ts
+new file mode 100644
+index 00000000..fd05f599
+--- /dev/null
++++ b/client/components/native-prompt-details.ts
+@@ -0,0 +1,170 @@
++import { Platform } from "react-native";
++import type { PluginClientContext } from "@getpaseo/plugin/client";
++import { turnUsageRpc, type RecordedTurn } from "../../shared/turn-usage-rpc";
++import { formatTokens } from "./user-message";
++
++type Usage = NonNullable<RecordedTurn["usage"]>;
++const CHAT = '[data-testid="agent-chat-scroll"]';
++const FOOTER = '[data-testid="user-message"][aria-busy="false"] [data-testid="user-message-trailing-row"]';
++const TAB_PREFIX = "workspace-tab-agent_";
++const ACTIVE_TAB = `[data-testid^="${TAB_PREFIX}"][aria-selected="true"]`;
++
++function findAgent(chat: Element): string | undefined {
++  const pane = chat.closest('[data-testid="split-group-child"]');
++  const active = pane?.querySelector(ACTIVE_TAB) ??
++    (document.querySelectorAll(ACTIVE_TAB).length === 1 ? document.querySelector(ACTIVE_TAB) : null);
++  return active?.getAttribute("data-testid")?.slice(TAB_PREFIX.length) ??
++    window.location.pathname.match(/\/agent\/([^/]+)/)?.[1];
++}
++
++function observeUsage(client: PluginClientContext, agentId: string, changed: () => void) {
++  const timeline = client.paseo.agents.ref(agentId).timeline;
++  const live = new Map<string, Usage>();
++  let byMessage = new Map<string, Usage>();
++  let closed = false;
++  let refreshing = false;
++  let dirty = false;
++  let epoch = 0;
++
++  async function refresh() {
++    if (closed) return;
++    if (refreshing) { dirty = true; return; }
++    refreshing = true;
++    const generation = epoch;
++    try {
++      const page = await timeline.refetch({ direction: "tail", projection: "projected", limit: 80, wholeTurns: true });
++      const prompts = page.entries.filter(entry => entry.item.type === "user_message" && entry.turnId);
++      const since = Math.min(...prompts.map(entry => Date.parse(entry.timestamp)).filter(Number.isFinite));
++      const { turns } = Number.isFinite(since)
++        ? await client.rpc(turnUsageRpc, { agentId, since }).catch(() => ({ turns: [] }))
++        : { turns: [] };
++      if (closed || generation !== epoch) return;
++      const next = new Map<string, Usage>();
++      for (const { item, turnId, timestamp } of prompts) {
++        if (item.type !== "user_message" || !turnId) continue;
++        const at = Date.parse(timestamp);
++        const record = turns.find(turn => turn.turnId === turnId && turn.endedAt >= at &&
++          (turn.startedAt === undefined || Math.abs(turn.startedAt - at) <= 15_000));
++        const usage = live.get(turnId) ?? record?.usage;
++        if (!usage) continue;
++        for (const id of [item.messageId, item.clientMessageId]) if (id) next.set(id, usage);
++      }
++      byMessage = next;
++      changed();
++    } catch {
++      // 断线时保留已核对的用量，订阅恢复后刷新。
++    } finally {
++      refreshing = false;
++      if (dirty) { dirty = false; void refresh(); }
++    }
++  }
++
++  const unsubscribe = timeline.subscribe(({ event }) => {
++    if (event.type === "replacement") {
++      epoch++;
++      live.clear();
++      byMessage.clear();
++      changed();
++    }
++    if (event.type === "turn_completed" && event.turnId && event.usage) {
++      live.set(event.turnId, event.usage);
++      if (live.size > 80) live.delete(live.keys().next().value!);
++    }
++    if (event.type === "turn_completed" || event.type === "replacement" || event.type === "subscription_restored") {
++      void refresh();
++    }
++  });
++  void unsubscribe.ready.then(refresh, () => {});
++  return {
++    get: (id: string) => byMessage.get(id),
++    stop() { closed = true; unsubscribe(); },
++  };
++}
++
++function appendUsage(footer: Element, usage: Usage): () => void {
++  const button = document.createElement("button");
++  const breakdown = document.createElement("div");
++  button.type = "button";
++  button.dataset.bpPromptUsage = "true";
++  button.setAttribute("aria-expanded", "false");
++  button.textContent = usage.outputTokens === undefined ? "usage" : `${formatTokens(usage.outputTokens)} tokens`;
++  breakdown.dataset.bpPromptBreakdown = "true";
++  breakdown.hidden = true;
++  const figures = [
++    ["Input", usage.inputTokens],
++    ["Cached", usage.cachedInputTokens],
++    ["Output", usage.outputTokens],
++  ] as const;
++  for (const [label, count] of figures) {
++    if (count === undefined) continue;
++    const row = document.createElement("div");
++    const value = document.createElement("span");
++    value.textContent = formatTokens(count);
++    row.append(label, value);
++    breakdown.append(row);
++  }
++  button.addEventListener("click", () => {
++    breakdown.hidden = !breakdown.hidden;
++    button.setAttribute("aria-expanded", String(!breakdown.hidden));
++  });
++  footer.append(button, breakdown);
++  return () => { button.remove(); breakdown.remove(); };
++}
++
++export function installNativePromptDetails(client: PluginClientContext): () => void {
++  if (Platform.OS !== "web" || typeof document === "undefined") return () => {};
++  const agents = new Map<string, ReturnType<typeof observeUsage>>();
++  const displayed = new Map<Element, { key: string; remove: () => void }>();
++  let frame: number | undefined;
++
++  function scan() {
++    frame = undefined;
++    const active = new Set<string>();
++    const visible = new Set<Element>();
++    for (const chat of document.querySelectorAll(CHAT)) {
++      if (!chat.getClientRects().length) continue;
++      const agentId = findAgent(chat);
++      if (!agentId) continue;
++      active.add(agentId);
++      let agent = agents.get(agentId);
++      if (!agent) agents.set(agentId, agent = observeUsage(client, agentId, schedule));
++      for (const footer of chat.querySelectorAll(FOOTER)) {
++        const id = footer.closest("[data-message-id]")?.getAttribute("data-message-id");
++        const usage = id && agent.get(id);
++        if (!id || !usage ||
++          [usage.inputTokens, usage.cachedInputTokens, usage.outputTokens].every(value => value === undefined)) continue;
++        visible.add(footer);
++        const key = JSON.stringify([agentId, id, usage.inputTokens, usage.cachedInputTokens, usage.outputTokens]);
++        const existing = displayed.get(footer);
++        if (existing?.key === key && footer.querySelector("[data-bp-prompt-usage]")) continue;
++        existing?.remove();
++        displayed.set(footer, { key, remove: appendUsage(footer, usage) });
++      }
++    }
++    for (const [id, agent] of agents) {
++      if (active.has(id)) continue;
++      agent.stop();
++      agents.delete(id);
++    }
++    for (const [footer, record] of displayed) {
++      if (visible.has(footer)) continue;
++      record.remove();
++      displayed.delete(footer);
++    }
++  }
++
++  function schedule() {
++    if (frame === undefined) frame = window.requestAnimationFrame(scan);
++  }
++
++  const observer = new MutationObserver(schedule);
++  observer.observe(document.body, { childList: true, subtree: true, attributes: true,
++    attributeFilter: ["aria-selected", "aria-busy", "data-message-id"] });
++  schedule();
++  return () => {
++    observer.disconnect();
++    if (frame !== undefined) window.cancelAnimationFrame(frame);
++    for (const agent of agents.values()) agent.stop();
++    for (const record of displayed.values()) record.remove();
++  };
++}
+diff --git a/client/components/markdown/lex.ts b/client/components/markdown/lex.ts
+index 31d512b9..d06b627f 100644
+--- a/client/components/markdown/lex.ts
++++ b/client/components/markdown/lex.ts
+@@ -10,11 +10,11 @@ import { Lexer, type MarkedOptions, type Token, type TokenizerThis } from "../..
+ import { perfCount, perfOn } from "../../debug/perf";
+ import { insightStart, insightTokenizer } from "./insight";
+ import { codexBlockStart, codexBlockTokenizer, codexInlineStart, codexInlineTokenizer } from "./codex";
++import { inlineMathStart, inlineMathTokenizer, isEscaped, protectMathTablePipes, recognizeBareMath } from "./inline-math-token";
+
+ /**
+- * `$$ … $$` on its own lines: TeX shown as source (plan D6, no KaTeX). An
+- * unclosed run takes the rest of the input, like an unclosed fence, so a
+- * formula that is still streaming is a math block from its first character.
++ * Display math stays together while streaming, including before the closing
++ * delimiter has arrived.
+  */
+ export interface MathToken {
+   type: "math";
+@@ -23,20 +23,32 @@ export interface MathToken {
+   closed: boolean;
+ }
+
+-const MATH_CLOSED_RE = /^ {0,3}\$\$([\s\S]*?)\$\$[ \t]*(?:\n+|$)/;
+-const MATH_OPEN_RE = /^ {0,3}\$\$([\s\S]*)$/;
+-const MATH_START_RE = /(?:^|\n) {0,3}\$\$/;
++const MATH_ENVIRONMENT = String.raw`(?:equation|align|alignat|gather|multline|flalign|displaymath|[pbBvV]?matrix|smallmatrix|dcases|d?rcases)\*?|aligned(?:at)?|gathered|split|cases|array|CD|prooftree|empheq|numcases|subnumcases`;
++const MATH_OPEN = String.raw`(?:\$\$|\\\[(?=[ \t]*(?:\n|$)|[^\n]*\\\])|\\begin\{(${MATH_ENVIRONMENT})\})`;
++const MATH_OPEN_RE = new RegExp(String.raw`^ {0,3}${MATH_OPEN}`);
++const MATH_START_RE = new RegExp(String.raw`\n {0,3}${MATH_OPEN}`);
++const PARAGRAPH_BOUNDARY = /\n(?:[ \t]*\n|(?= {0,3}(?:#{1,6}[ \t]|[-+*][ \t]|\d+[.)][ \t]|>|\x60{3,}|~{3,})))/;
+
+ function mathTokenizer(src: string): MathToken | undefined {
+-  const closed = MATH_CLOSED_RE.exec(src);
+-  if (closed !== null) {
+-    return { type: "math", raw: closed[0], text: (closed[1] ?? "").trim(), closed: true };
+-  }
+   const open = MATH_OPEN_RE.exec(src);
+-  if (open !== null) {
+-    return { type: "math", raw: open[0], text: (open[1] ?? "").trim(), closed: false };
++  if (!open) return undefined;
++  const start = open[0].length;
++  const environment = open[1];
++  const closer = environment ? `\\end{${environment}}` : open[0].endsWith("$$") ? "$$" : "\\]";
++  let at = src.indexOf(closer, start);
++  while (at >= 0 && isEscaped(src, at)) at = src.indexOf(closer, at + closer.length);
++  if (at >= 0) {
++    const end = at + closer.length;
++    const whitespace = /^[ \t]*(?:\n+|$)/.exec(src.slice(end))?.[0] ?? "";
++    return {
++      type: "math", raw: src.slice(0, end) + whitespace,
++      text: (environment ? src.slice(0, end) : src.slice(start, at)).trim(), closed: true,
++    };
+   }
+-  return undefined;
++  // 开始符缺少配对时，后面的 Markdown 块继续单独解析。
++  const boundary = PARAGRAPH_BOUNDARY.exec(src.slice(start));
++  const end = boundary ? start + boundary.index : src.length;
++  return { type: "math", raw: src.slice(0, end), text: src.slice(start, end).trim(), closed: false };
+ }
+
+ /** Where a math block could interrupt a paragraph, so the paragraph stops there. */
+@@ -96,6 +108,46 @@ const LITERAL_OPTIONS: MarkedOptions = {
+   },
+ };
+
++function withMathTables(options: MarkedOptions): MarkedOptions {
++  // Marked initializes its default tokenizer on the options on construction.
++  const tokenizer = new Lexer(options).options.tokenizer!;
++  const markedTable = tokenizer.table;
++  tokenizer.table = function (src) {
++    const candidate = this.rules.block.table.exec(src);
++    if (!candidate || !this.rules.other.tableDelimiter.test(candidate[2]!)) return undefined;
++    const raw = candidate[0];
++    if (!/\$|\\[([]/.test(raw)) return markedTable.call(this, src);
++
++    const protectedSource = raw.split("\n").map((line, index) =>
++      index === 1 ? line : protectMathTablePipes(line)).join("\n");
++    if (protectedSource !== raw) {
++      const table = markedTable.call(this, protectedSource);
++      if (table) {
++        // The lexer advances by raw.length. Copy and selection use this source too.
++        table.raw = raw;
++        return table;
++      }
++    }
++    return markedTable.call(this, src);
++  };
++  return options;
++}
++
++function mathOptions(base: MarkedOptions): MarkedOptions {
++  const extensions = base.extensions!;
++  return withMathTables({
++    ...base,
++    extensions: {
++      ...extensions,
++      inline: [inlineMathTokenizer, ...extensions.inline!],
++      startInline: [inlineMathStart, ...extensions.startInline!],
++    },
++  });
++}
++
++const MATH_LEXER_OPTIONS = mathOptions(LEXER_OPTIONS);
++const LITERAL_MATH_OPTIONS = mathOptions(LITERAL_OPTIONS);
++
+ /** Block-level tokens only: what the splitter needs, without inline work. */
+ export function lexBlockTokens(markdown: string, codex = true): Token[] {
+   return new Lexer(codex ? LEXER_OPTIONS : LITERAL_OPTIONS).blockTokens(markdown);
+@@ -119,9 +171,11 @@ const tails = new Map<string, Token[]>();
+  * treat the result as read-only: it is shared by every block with this
+  * source. `open` marks the tail of a reply that is still streaming.
+  */
+-export function lexBlock(raw: string, open = false, codex = true): Token[] {
+-  const key = (codex ? "1" : "0") + raw;
+-  const options = codex ? LEXER_OPTIONS : LITERAL_OPTIONS;
++export function lexBlock(raw: string, open = false, codex = true, inlineMath = false): Token[] {
++  const key = `${codex ? "1" : "0"}${inlineMath ? "m" : "p"}:${raw}`;
++  const options = codex
++    ? inlineMath ? MATH_LEXER_OPTIONS : LEXER_OPTIONS
++    : inlineMath ? LITERAL_MATH_OPTIONS : LITERAL_OPTIONS;
+   const hit = lru.get(key);
+   if (hit !== undefined) {
+     // Re-inserting moves the key to the young end of the insertion order.
+@@ -134,6 +188,7 @@ export function lexBlock(raw: string, open = false, codex = true): Token[] {
+     const tail = tails.get(key);
+     if (tail !== undefined) return tail;
+     const tokens: Token[] = Lexer.lex(raw, options);
++    if (inlineMath) recognizeBareMath(tokens);
+     tails.set(key, tokens);
+     if (tails.size > TAIL_LIMIT) {
+       const oldest = tails.keys().next().value;
+@@ -142,6 +197,7 @@ export function lexBlock(raw: string, open = false, codex = true): Token[] {
+     return tokens;
+   }
+   const tokens: Token[] = Lexer.lex(raw, options);
++  if (inlineMath) recognizeBareMath(tokens);
+   lru.set(key, tokens);
+   while (lru.size > LRU_LIMIT) {
+     const oldest = lru.keys().next().value;
+diff --git a/client/components/markdown/markdown-view.tsx b/client/components/markdown/markdown-view.tsx
+index e9537db0..ab853b81 100644
+--- a/client/components/markdown/markdown-view.tsx
++++ b/client/components/markdown/markdown-view.tsx
+@@ -7,6 +7,7 @@ import { surfaceProps } from "../view-props";
+ import { perfOn, probeMarkdown } from "../../debug/perf";
+ import { createBlockCache, splitBlocks, type BlockCache } from "./blocks";
+ import { blockKind, lexBlock, warmLexer } from "./lex";
++import { collectMathLabels } from "./inline-math-token";
+ import { repairTail } from "./repair";
+ import type { RenderContext } from "./render/context";
+ import { useLinkServices } from "../use-link-card";
+@@ -46,6 +47,8 @@ export interface MarkdownViewProps {
+    * and its open code fence is not sent for highlighting yet.
+    */
+   streaming?: boolean;
++  /** Typeset LaTeX in settled assistant replies. */
++  renderMath?: boolean;
+   /** Compact only: fenced code starts folded to a one-line summary. */
+   collapseCode?: boolean;
+   /** `layout.compact`: the touch layout's wider block gap. */
+@@ -106,6 +109,7 @@ export function MarkdownView({
+   tokens: given,
+   variant,
+   streaming = false,
++  renderMath = false,
+   collapseCode = false,
+   compact = false,
+   quiet = false,
+@@ -144,7 +148,7 @@ export function MarkdownView({
+       const last = result.blocks.length - 1;
+       const kinds = result.blocks.map((raw, index) => ({
+         kind: blockKind(
+-          index === last ? lexBlock(result.tail, streaming, codexDirectives) : lexBlock(raw, false, codexDirectives),
++          index === last ? lexBlock(result.tail, streaming, codexDirectives, renderMath) : lexBlock(raw, false, codexDirectives, renderMath),
+         ),
+       }));
+       // A tail the repair held back entirely (a lone `#` or `-`) draws
+@@ -153,7 +157,7 @@ export function MarkdownView({
+       return kinds;
+     });
+     return result;
+-  }, [text, cache, streaming, instance, codexDirectives]);
++  }, [text, cache, streaming, instance, codexDirectives, renderMath]);
+
+   // Sizes follow the host's content size (S7 §2.3); the metrics object is
+   // cached per input, so the context — and every finished block — stays put
+@@ -170,6 +174,10 @@ export function MarkdownView({
+   const plainProse = Platform.OS === "ios" && (streaming || renderText !== undefined);
+   // Read once per reply and handed to its links: a link holds no hooks of its own.
+   const links = useLinkServices(tokens);
++  const displayMath = renderMath && !streaming;
++  const formulaLabels = useMemo(() => displayMath && /\\(?:eqref|ref)\b/.test(text) && text.includes("\\label") && text.includes("\\tag")
++    ? collectMathLabels(lexBlock(text, false, codexDirectives, true)) : undefined,
++  [displayMath, text, codexDirectives]);
+   const context = useMemo<RenderContext>(
+     () => ({
+       styles,
+@@ -181,12 +189,15 @@ export function MarkdownView({
+       codexDirectives,
+       blockSelection,
+       replyGutter,
++      displayMath,
++      inlineMath: renderMath,
++      formulaLabels,
+       onRevealPath,
+       imagePaths,
+       renderText,
+       links,
+     }),
+-    [styles, tokens, metrics, variant, collapseCode, plainProse, codexDirectives, blockSelection, replyGutter, onRevealPath, imagePaths, renderText, links],
++    [styles, tokens, metrics, variant, collapseCode, plainProse, displayMath, renderMath, formulaLabels, codexDirectives, blockSelection, replyGutter, onRevealPath, imagePaths, renderText, links],
+   );
+
+   // A streamed chunk changes the tail and leaves every block before it as it
+diff --git a/client/components/markdown/render/blocks.tsx b/client/components/markdown/render/blocks.tsx
+index 16c2a46c..cac3cb73 100644
+--- a/client/components/markdown/render/blocks.tsx
++++ b/client/components/markdown/render/blocks.tsx
+@@ -9,6 +9,8 @@ import { lexBlock } from "../lex";
+ import { CodexBlock } from "./codex-block";
+ import { CodexFileGroup } from "./codex-cards";
+ import { CodeBlock } from "./code-block";
++import { DisplayMath } from "./display-math";
++import { isMathFence } from "../inline-math-token";
+ import type { RenderContext } from "./context";
+ import { codeSurface } from "../../host-font-escape";
+ import { contentTextProps, contentTextStyle } from "../../../ui/content-text";
+@@ -158,10 +160,12 @@ function renderBlock(
+   }
+
+   if (generic.type === "math") {
+-    // TeX source on the code face (plan D6): readable, and copyable as TeX.
+     const math = generic as unknown as MathToken;
++    if (context.displayMath && math.closed && math.text) {
++      return <DisplayMath key={key} tex={math.text} context={context} />;
++    }
+     return (
+-      <MarkdownProse key={key} context={context} {...(codeSurface as object)} style={styles.plain} text={math.text} />
++      <MarkdownProse key={key} context={context} {...(codeSurface as object)} style={styles.plain} text={math.raw.trimEnd()} />
+     );
+   }
+
+@@ -229,6 +233,9 @@ function renderBlock(
+       return <QuoteBlock key={key} token={token} context={context} prefix={key} options={options} />;
+
+     case "code":
++      if (context.displayMath && isMathFence(token.lang, token.raw) && token.text.trim()) {
++        return <DisplayMath key={key} tex={token.text} context={context} />;
++      }
+       return <CodeBlock key={key} token={token} context={context} open={options.open} />;
+
+     case "hr":
+diff --git a/client/components/markdown/render/context.ts b/client/components/markdown/render/context.ts
+index f15b1431..f1058caa 100644
+--- a/client/components/markdown/render/context.ts
++++ b/client/components/markdown/render/context.ts
+@@ -32,6 +32,11 @@ export interface RenderContext {
+    */
+   links?: LinkServices;
+   imagePaths?: readonly string[];
++  displayMath?: boolean;
++  inlineMath?: boolean;
++  formulaLabels?: ReadonlyMap<string, string>;
++  mathFontSize?: number;
++  mathMaxWidth?: number;
+   /** Press on a path in the prose; absent: `PathText` falls back to its context. */
+   onRevealPath?: (path: string, onMissing?: () => void) => void;
+ }
+diff --git a/client/components/markdown/render/inline.tsx b/client/components/markdown/render/inline.tsx
+index b5e45dae0affd169baa02afe60b01b14a4f1ba2f..022b56f29c39249365e7d4a08723806fc4710c2e 100644
+--- a/client/components/markdown/render/inline.tsx
++++ b/client/components/markdown/render/inline.tsx
+@@ -22,6 +22,8 @@ import { InlineFavicon } from "../../inline-favicon";
+
+ import { LINK_HREF_ATTRIBUTE, LINK_PANE_ATTRIBUTE } from "../../link-card-model";
+ import { dashKey, ensureLinkHoverStyle, linkHoverProps } from "./link-hover";
++import type { InlineMathToken } from "../inline-math-token";
++import { InlineMath } from "./inline-math";
+
+ export { inlineText } from "./inline-text";
+
+@@ -80,6 +82,11 @@ export function renderInline(
+       case "br":
+         out.push("\n");
+         return;
++      case "mathInline":
++        out.push(context.displayMath
++          ? <InlineMath key={key} token={token as InlineMathToken} context={context} />
++          : token.raw);
++        return;
+       case "html":
+         // HTML is shown as the source the author wrote, never interpreted.
+         out.push(context.renderText ? context.renderText(token.raw) : token.raw);
+diff --git a/client/components/markdown/render/md-block.tsx b/client/components/markdown/render/md-block.tsx
+index 0247a45aad26727221156ce1e282dcfe70123c78..3931932460032dcaad97c6f77bf1a1d4e8eb5fd6 100644
+--- a/client/components/markdown/render/md-block.tsx
++++ b/client/components/markdown/render/md-block.tsx
+@@ -40,7 +40,7 @@ function MdBlockBody({ raw, open, first, openingRuleMargin, replyAction, context
+     finishedBefore.current = !open;
+   });
+
+-  const tokens = lexBlock(raw, open, context.codexDirectives === true);
++  const tokens = lexBlock(raw, open, context.codexDirectives === true, context.inlineMath);
+   // While the block is the open tail, the parts a chunk left alone keep what
+   // was drawn for them. A link definition or a footnote changes how text
+   // before it reads, so a block holding one is drawn whole every time.
+diff --git a/client/components/markdown/render/native-prose-source.ts b/client/components/markdown/render/native-prose-source.ts
+index 5eac63c2fb6f9fc3bc43b0d81336b5037d0d4dc8..b172c38cd50e55ecfbbacf79600a3c44d9d44b7b 100644
+--- a/client/components/markdown/render/native-prose-source.ts
++++ b/client/components/markdown/render/native-prose-source.ts
+@@ -6,6 +6,7 @@ import { localImagePath, localPath } from "./local-path";
+ import { lexBlock } from "../lex";
+ import { parseWebLink } from "../../../tools/web-link";
+ import { publicHost } from "../../../../shared/public-host";
++import { hasInlineMath } from "../inline-math-token";
+
+ export type ProseLink = { kind: "path" | "file" | "url"; target: string; copyLabel?: string };
+ export const PROSE_CODE_PATH_PREFIX = "bc-prose://path/";
+@@ -132,6 +133,7 @@ export function hasCodexInline(tokens: readonly Token[]): boolean {
+ export function nativeParagraphs(tokens: readonly Token[]): boolean {
+   return !hasCodexInline(tokens) && tokens.some((token) => token.type === "paragraph" || token.type === "text") && tokens.every((token) =>
+     token.type === "space" || ((token.type === "paragraph" || token.type === "text") &&
++      !hasInlineMath(token.tokens) &&
+       !token.tokens?.some((run) => run.type === "image" && localImagePath(run.href) !== null)));
+ }
+
+diff --git a/client/components/markdown/render/prose.tsx b/client/components/markdown/render/prose.tsx
+index 5e0049f4def8f2abf81ba11f1cd4585ad226e7e9..546e222b450d16f7e5c8177a1e7e5ef5d72c1632 100644
+--- a/client/components/markdown/render/prose.tsx
++++ b/client/components/markdown/render/prose.tsx
+@@ -18,6 +18,7 @@ import { useFilePreview } from "../../../details/file-preview";
+ import { linkFaviconSize } from "./inline";
+ import { faviconFailed, faviconLoaded, faviconSource, prefetchFavicon, siteFaviconUrl, useFaviconSites } from "../../favicon-cache";
+ import { webLinkSites, type FaviconPolicy } from "./native-prose-source";
++import { hasInlineMath } from "../inline-math-token";
+
+ // Paseo 0.12 registers this Fabric component and its view config before rendering plugins.
+ // Use the host's native view without bundling a second Markdown runtime or native library.
+@@ -39,12 +40,14 @@ interface Props extends TextProps {
+ /** A paragraph, heading or list body; code fences and tables keep their existing renderers. */
+ export function MarkdownProse({ context, tokens, text, prefix, bold, style, ...rest }: Props) {
+   const selection = useContext(BlockSelectionContext);
+-  if (Platform.OS !== "ios" || context.plainProse || (tokens && hasCodexInline(tokens))) {
+-    const body = text === undefined ? renderInline(tokens, context, "p", bold) : context.renderText ? context.renderText(text) : text;
++  const inlineAttachments = context.displayMath === true && hasInlineMath(tokens);
++  if (Platform.OS !== "ios" || context.plainProse || inlineAttachments || (tokens && hasCodexInline(tokens))) {
++    const inlineContext = inlineAttachments ? { ...context, mathFontSize: StyleSheet.flatten(style)?.fontSize } : context;
++    const body = text === undefined ? renderInline(tokens, inlineContext, "p", bold) : context.renderText ? context.renderText(text) : text;
+     // A selected block (iOS while streaming, Android) gives up native selection
+     // as the native prose does, so a double tap leaves one highlight, not two.
+     // `selectionColor` is Android's highlight; web paints `::selection` (`text-selection.ts`).
+-    return <ProseText style={style} selectionColor={context.tokens.textSelection} {...rest}
++    return <ProseText style={style} inlineAttachments={inlineAttachments} selectionColor={context.tokens.textSelection} {...rest}
+       {...(selection?.selected ? { selectable: false } : null)}>{prefix
+       ? [<ProseSpan key="prefix" style={context.styles.headingHash}>{prefix}</ProseSpan>, body]
+       : body}</ProseText>;
+diff --git a/client/components/markdown/render/table.tsx b/client/components/markdown/render/table.tsx
+index c40ab82abbae3650e433e107962b426da2260f33..2880ba7df5f9990a3cf3e7a3d71810ba9e2f311b 100644
+--- a/client/components/markdown/render/table.tsx
++++ b/client/components/markdown/render/table.tsx
+@@ -3,6 +3,7 @@ import { Animated, Platform, ScrollView, StyleSheet, Text, View, type LayoutChan
+ import type { Tokens } from "../../../vendor/marked";
+ import type { RenderContext } from "./context";
+ import { inlineWidth, renderInline } from "./inline";
++import { hasInlineMath } from "../inline-math-token";
+ import { nextReuse, reuseNode, type NodeReuse } from "./reuse";
+ import { contentTextProps, contentTextStyle } from "../../../ui/content-text";
+ import { ProseText } from "../../../ui/prose-text";
+@@ -202,6 +203,11 @@ export function MdTable({
+       {cells.map((cell, column) => {
+         const cellKey = `${cellPrefix}${column}`;
+         const selected = rangeHas(ranges, row, column);
++        const cellContext = context.displayMath && hasInlineMath(cell.tokens) ? {
++          ...context,
++          mathFontSize: metrics.cellSize,
++          mathMaxWidth: Math.max(1, (widths[column] ?? metrics.columnMin) - TABLE_CELL_PADDING * 2 - TABLE_DIVIDER_WIDTH),
++        } : context;
+         // One Text per cell: on iOS and Android the frame takes the touches
+         // and finds the cell from its rows and column starts.
+         return (
+@@ -223,7 +229,7 @@ export function MdTable({
+               selected && { backgroundColor: context.tokens.textSelection },
+             ]}
+           >
+-            {renderInline(cell.tokens, context, cellKey)}
++            {renderInline(cell.tokens, cellContext, cellKey)}
+           </CellText>
+         );
+       })}
+diff --git a/client/components/markdown/repair.ts b/client/components/markdown/repair.ts
+index c624bcf3d00f7f6da4a7a3d8f82e15cd8963c72f..2db0e2e345386cbb0a98d34e0f6122c002135a96 100644
+--- a/client/components/markdown/repair.ts
++++ b/client/components/markdown/repair.ts
+@@ -22,6 +22,7 @@
+  * `comparisonOperators`, which would rewrite what the author wrote.
+  */
+ import remend, { isWithinCodeBlock, type RemendHandler } from "remend";
++import { protectMathTablePipes } from "./inline-math-token";
+
+ // Digits alone are held too: `1` is a paragraph, `1.` an empty item and `1. x`
+ // a list, so a reveal that jumps from `1` past the held `1.` would draw a
+@@ -98,14 +99,14 @@ const tableHeader: RemendHandler = {
+
+     // A header row on its own: give it the delimiter it is about to get.
+     if (!ROW_RE.test(previous)) {
+-      const width = rowCells(line).length;
++      const width = rowCells(protectMathTablePipes(line)).length;
+       if (width === 0) return input;
+       return `${text}\n${delimiterFor(width)}`;
+     }
+
+     // Header plus a delimiter still being typed: finish the delimiter.
+     if (DELIMITER_RE.test(line) && !ROW_RE.test(lineTwoBack)) {
+-      const width = rowCells(previous).length;
++      const width = rowCells(protectMathTablePipes(previous)).length;
+       if (width === 0) return input;
+       return `${text.slice(0, start)}${delimiterFor(width, rowCells(line))}`;
+     }
+diff --git a/client/components/reply-block-menu.tsx b/client/components/reply-block-menu.tsx
+index c0e47deb95b8d9c65ebd7feaa57bae391f2d421a..3957c78afe334bfc9b4901d6767b6b57e5b24ad9 100644
+--- a/client/components/reply-block-menu.tsx
++++ b/client/components/reply-block-menu.tsx
+@@ -11,6 +11,7 @@ import { MENU, type MenuItem, type MenuSection } from "../ui/menu/cascade-menu";
+ import { PointMenu } from "../ui/menu/point-menu";
+ import { TasksTypography } from "../tasks/typography";
+ import { useCopy } from "../ui/use-copy";
++import { copyImage } from "../ui/element-image";
+ import { Icon, useToast } from "@getpaseo/plugin/client/ui";
+ import type { PluginIcon } from "@getpaseo/plugin/client";
+ import { useEnhancerPreferences } from "../preferences";
+@@ -48,6 +49,7 @@ const TRANSLATE_KEY = "T";
+  */
+ export function replyBlockMenu(input: {
+   language: SettingsLanguagePreference;
++  copyImage?: () => void;
+   /** The live selection under the click, if any. */
+   selection: SelectionMenuTarget | null;
+   /** Plain visible text for non-Markdown blocks; overrides `markdown` when set. */
+@@ -81,7 +83,8 @@ export function replyBlockMenu(input: {
+     ], selection.translate ? [{ key: "block-menu-translate", leading: mark(TRANSLATE_ICON), label: label("Translate selected"), shortcut: TRANSLATE_KEY, onSelect: selection.translate }] : []);
+   }
+   const copy = input.plainText !== undefined ? { text: input.plainText } : replyBlockCopy(input.markdown, input.codexDirectives);
+-  if (!copy.text.trim()) return [];
++  const hasText = copy.text.trim() !== "";
++  if (!hasText && !input.copyImage) return [];
+   const state = input.translation;
+   const translate: MenuItem[] = [];
+   if (state) {
+@@ -93,17 +96,19 @@ export function replyBlockMenu(input: {
+         : retry ? { key: "block-menu-translate", icon: "RotateCw", label: label("Retry"), shortcut: TRANSLATE_KEY, onSelect: state.toggle }
+           : { key: "block-menu-translate", leading: mark(TRANSLATE_ICON), label: label("Translate"), shortcut: TRANSLATE_KEY, onSelect: state.toggle });
+   }
+-  return sections([
+-    { key: "block-menu-copy", icon: "Copy", label: label("Copy"), shortcut: COPY_KEY, onSelect: () => actions.copy(copy.text) },
+-    { key: "block-menu-quote", icon: "TextQuote", label: label("Quote"), shortcut: QUOTE_KEY, onSelect: () => {
+-      const images = input.quoteImages;
+-      if (images) {
+-        void images().then((taken) => { if (taken) actions.quoted(); else actions.quoteImagesFailed(); }, actions.quoteImagesFailed);
+-        return;
+-      }
+-      if (actions.quote(copy.text)) actions.quoted(); else actions.quoteFallback(copy.text);
+-    } },
+-  ], translate);
++  const copyItem: MenuItem = {
++    key: "block-menu-copy", icon: "Copy", label: label("Copy"), shortcut: COPY_KEY,
++    onSelect: input.copyImage ?? (() => actions.copy(copy.text)),
++  };
++  const quoteItem: MenuItem = { key: "block-menu-quote", icon: "TextQuote", label: label("Quote"), shortcut: QUOTE_KEY, onSelect: () => {
++    const images = input.quoteImages;
++    if (images) {
++      void images().then((taken) => { if (taken) actions.quoted(); else actions.quoteImagesFailed(); }, actions.quoteImagesFailed);
++      return;
++    }
++    if (actions.quote(copy.text)) actions.quoted(); else actions.quoteFallback(copy.text);
++  } };
++  return sections(hasText || input.quoteImages ? [copyItem, quoteItem] : [copyItem], translate);
+ }
+
+ /**
+@@ -112,6 +117,7 @@ export function replyBlockMenu(input: {
+  */
+ export function ReplyBlockMenu(props: {
+   point: { x: number; y: number };
++  image?: HTMLImageElement | null;
+   selection: SelectionMenuTarget | null;
+   /** Plain visible text for non-Markdown blocks; overrides `markdown` when set. */
+   plainText?: string;
+@@ -128,9 +134,16 @@ export function ReplyBlockMenu(props: {
+   const toast = useToast();
+   const { language } = useEnhancerPreferences();
+   const theme = props.tokens.hostTheme;
++  const image = props.image;
+   const sections = replyBlockMenu({
+     language, selection: props.selection, plainText: props.plainText, markdown: props.markdown, codexDirectives: props.codexDirectives, quoteImages: props.quoteImages, translation: props.translation,
+     iconColor: theme.colors.foregroundMuted,
++    copyImage: image ? () => {
++      void copyImage(image).then(
++        () => toast.show(toolbarLabel("Copied", language)),
++        () => toast.error(toolbarLabel("Couldn't copy", language)),
++      );
++    } : undefined,
+     actions: {
+       copy: (text) => { void copy(text, { feedback: "toast", label: "Copy" }); },
+       quote: (snippet) => insertIntoComposer(snippet, props.element, false),
+diff --git a/client/components/turn-footer.tsx b/client/components/turn-footer.tsx
+index e7d9fed0581f0d8cdee4b5f3ab5ab7c3ba3bc053..e02d81c63e9e1af12e42274fe9e8c977e9c0c6ee 100644
+--- a/client/components/turn-footer.tsx
++++ b/client/components/turn-footer.tsx
+@@ -69,9 +69,10 @@ interface AssistantFooterProps {
+    * the footer. Null on older hosts and in previews.
+    */
+   hostFooter?: { spaceAbove: number } | null;
++  spaceBeforePrompt?: boolean;
+ }
+
+-export function AssistantFooter({ text, at, agentName, modelId, modelName, thinkingLabel, durationMs, startedAt, usage, tokens, translation, compact = false, hostFooter = null }: AssistantFooterProps) {
++export function AssistantFooter({ text, at, agentName, modelId, modelName, thinkingLabel, durationMs, startedAt, usage, tokens, translation, compact = false, hostFooter = null, spaceBeforePrompt = false }: AssistantFooterProps) {
+   // The shared copy path (plan §3.8): a check for 1.2 s on success, a toast
+   // on failure, and no timer left running after unmount.
+   const { copied, copy } = useCopy();
+@@ -110,6 +111,8 @@ export function AssistantFooter({ text, at, agentName, modelId, modelName, think
+     if (modelId) void modelCopy.copy(modelId, { label: "Copy model name" });
+   }, [modelId, modelCopy.copy]);
+   const handleCopy = useCallback(() => void copy(text, { label: "Copy reply" }), [copy, text]);
++  const footerGap = hostFooter && hostFooter.spaceAbove > 0 ? HOST_FOOTER_GAP - hostFooter.spaceAbove : space.lg;
++  const bottomMargin = footerGap - gap.correction + (spaceBeforePrompt ? space.lg : 0);
+
+   const styles = useMemo(
+     () =>
+@@ -124,7 +127,7 @@ export function AssistantFooter({ text, at, agentName, modelId, modelName, think
+           // Keep Copy clear of the composer in both desktop and compact layouts.
+           // Above the host's footer the row takes back the host's room instead,
+           // leaving the two rows `HOST_FOOTER_GAP` apart.
+-          marginBottom: (hostFooter && hostFooter.spaceAbove > 0 ? HOST_FOOTER_GAP - hostFooter.spaceAbove : space.lg) - gap.correction,
++          marginBottom: bottomMargin,
+           flexDirection: "row",
+           // A phone keeps one line and drops items instead (`fitOneLine`).
+           flexWrap: compact ? "nowrap" : "wrap",
+@@ -170,7 +173,7 @@ export function AssistantFooter({ text, at, agentName, modelId, modelName, think
+           ...unselectable,
+         },
+       }),
+-    [tokens, compact, hostFooter?.spaceAbove, gap.correction, lift],
++    [tokens, compact, bottomMargin, lift],
+   );
+
+   if (hosted && !(translation && canTranslate) && !modelName && startedAt == null) return null;
+diff --git a/client/live-renderers.tsx b/client/live-renderers.tsx
+index ed1873379b894d682f8c8af0c81bb5d2bb11771b..68fc6e82883eaac5e5dc2135338b6a7ae09de3af 100644
+--- a/client/live-renderers.tsx
++++ b/client/live-renderers.tsx
+@@ -25,6 +25,7 @@ import { surfaceProps } from "./components/view-props";
+ import { dataUriFile, pasteImagesIntoComposer, selectionMenuTarget, useSelectionActions } from "./components/selection-actions";
+ import { ReplyBlockMenu, replyBlockCopy } from "./components/reply-block-menu";
+ import { useBlockContextMenu } from "./components/use-block-context-menu";
++import { timelineImageAtPoint } from "./web";
+ import { TurnUsageRow, type TurnUsage } from "./components/user-message";
+ import { NoticeCallout } from "./components/notice-callout";
+ import { useEnhancerPreferences } from "./preferences";
+@@ -634,10 +635,11 @@ function InlineReplyBlock({ state, replyKey, theme, tokens: given, compact, text
+   // untinted: the image is its own target.
+   const rootRef = useRef<View>(null);
+   const [menu, closeMenu] = useBlockContextMenu(rootRef, (point) => {
+-    const selection = selectionMenuTarget(point);
+-    return selection || replyBlockCopy(text, codexDirectives).text.trim() ? { selection } : null;
++    const image = timelineImageAtPoint(rootRef.current, point);
++    const selection = image ? null : selectionMenuTarget(point);
++    return image || selection || replyBlockCopy(text, codexDirectives).text.trim() ? { image, selection } : null;
+   });
+-  const menuTarget = menu ? menu.data.selection ? "selection" : imageOnly ? "image" : "block" : null;
++  const menuTarget = menu ? menu.data.selection ? "selection" : menu.data.image || imageOnly ? "image" : "block" : null;
+   const fullWidthHighlight = menuTarget === "block" && gutter > 0 && lexBlock(text, false, codexDirectives)
+     .some((token) => replyTranslationCard(token) === "card");
+   const imageCwd = useContext(PathContext).cwd ?? null;
+@@ -667,7 +669,7 @@ function InlineReplyBlock({ state, replyKey, theme, tokens: given, compact, text
+         style={{ position: "absolute", left: -BLOCK_MENU_HIGHLIGHT_OUTSET, right: (fullWidthHighlight ? 0 : gutter) - BLOCK_MENU_HIGHLIGHT_OUTSET, top: gap + leadingRuleOffset - BLOCK_MENU_HIGHLIGHT_OUTSET, bottom: -BLOCK_MENU_HIGHLIGHT_OUTSET,
+           borderRadius: radiusV2.block, backgroundColor: tokens.blockSelection }} /> : null}
+       <View style={loading ? { opacity: 0.55 } : undefined}>{children(openingRuleMargin, gutter, actionInProse ? translateSlot : undefined)}</View>
+-      {menu ? <ReplyBlockMenu point={menu.point} selection={menu.data.selection} markdown={text} codexDirectives={codexDirectives}
++      {menu ? <ReplyBlockMenu point={menu.point} selection={menu.data.selection} image={menu.data.image} markdown={text} codexDirectives={codexDirectives}
+         quoteImages={quoteImages} translation={enabled ? state : null} element={rootRef.current as unknown as Element | null} tokens={tokens} onClose={closeMenu} /> : null}
+       {actionInProse ? null : translateSlot}
+     </View>
+@@ -700,7 +702,7 @@ function AssistantBlockRenderer({ item, theme, layout, agentId, timestamp, inlin
+     {probe.node}
+     <PreferenceSyncSlot />
+     <SelectionTranslationScope agentId={agentId} kind="assistant_message" streaming={item.data.phase === "streaming"}>
+-      <InlineReplyBlock state={inline} replyKey={replyTranslationKey(agentId, timestamp.getTime())} theme={theme} tokens={tokens} compact={layout.compact} text={shown} originalText={item.data.text} codexDirectives={codexDirectives} firstBlock={item.data.blockIndex === 0} listContinuation={item.data.listContinuation}>{(openingRuleMargin, replyGutter, replyProseAction) => <MarkdownView replyProseAction={replyProseAction} codexDirectives={codexDirectives} text={shown} tokens={tokens} variant={preferences.markdownVariant} replyGutter={replyGutter}
++      <InlineReplyBlock state={inline} replyKey={replyTranslationKey(agentId, timestamp.getTime())} theme={theme} tokens={tokens} compact={layout.compact} text={shown} originalText={item.data.text} codexDirectives={codexDirectives} firstBlock={item.data.blockIndex === 0} listContinuation={item.data.listContinuation}>{(openingRuleMargin, replyGutter, replyProseAction) => <MarkdownView renderMath={item.data.phase !== "streaming"} replyProseAction={replyProseAction} codexDirectives={codexDirectives} text={shown} tokens={tokens} variant={preferences.markdownVariant} replyGutter={replyGutter}
+         compact={layout.compact} firstBlock={item.data.blockIndex === 0} openingRuleMargin={openingRuleMargin} onRevealPath={onRevealPath}
+         listContinuation={item.data.listContinuation} imagePaths={imagePaths}
+         probeId={`assistant:${timestamp.getTime()}:${item.data.blockIndex}`} />}</InlineReplyBlock>
+@@ -814,7 +816,7 @@ function LiveAssistantMessageRenderer({
+         <SystemCard envelope={envelope} tokens={tokens} compact={layout.compact} />
+       ) : (
+         <SelectionTranslationScope agentId={agentId} kind="assistant_message" streaming={streaming}>
+-          {inline ? <InlineReplyBlock state={inline} replyKey={replyTranslationKey(agentId, timestamp.getTime())} theme={theme} tokens={tokens} compact={layout.compact} text={translated ?? revealed} originalText={item.data.text} codexDirectives={codexDirectives} firstBlock={wholeTranslated !== null || item.data.blockIndex === undefined || item.data.blockIndex === 0} listContinuation={wholeTranslated !== null ? false : item.data.listContinuation}>{(openingRuleMargin, replyGutter, replyProseAction) => <MarkdownView replyProseAction={replyProseAction} codexDirectives={codexDirectives}
++          {inline ? <InlineReplyBlock state={inline} replyKey={replyTranslationKey(agentId, timestamp.getTime())} theme={theme} tokens={tokens} compact={layout.compact} text={translated ?? revealed} originalText={item.data.text} codexDirectives={codexDirectives} firstBlock={wholeTranslated !== null || item.data.blockIndex === undefined || item.data.blockIndex === 0} listContinuation={wholeTranslated !== null ? false : item.data.listContinuation}>{(openingRuleMargin, replyGutter, replyProseAction) => <MarkdownView renderMath={!streaming} replyProseAction={replyProseAction} codexDirectives={codexDirectives}
+             text={translated ?? revealed}
+             firstBlock={wholeTranslated !== null || item.data.blockIndex === undefined || item.data.blockIndex === 0}
+             openingRuleMargin={openingRuleMargin}
+@@ -997,7 +999,9 @@ const TurnFooter = memo(function TurnFooter({
+   const shown = useEnhancerPreferences().showReplyFooter;
+   if (!timing || !shown) return null;
+   return <CompletedReplyFooter agentId={agentId} replyAt={at.getTime()} text={text} theme={theme} at={new Date(timing.completedAt)} tokens={tokens}
+-    compact={compact} durationMs={timing.durationMs} startedAt={timing.startedAt} usage={timing.usage} hostFooterBelow={timing.endsTurn} takenBack={takenBack} />;
++    compact={compact} durationMs={timing.durationMs} startedAt={timing.startedAt} usage={timing.usage}
++    hostFooterBelow={timing.endsTurn} takenBack={takenBack}
++    spaceBeforePrompt={Platform.OS !== "web" && timing.followedByPrompt === true} />;
+ });
+
+ /**
+@@ -1017,7 +1021,7 @@ function hostFooterSpace(takenBack: number): { spaceAbove: number } {
+ /** The host's footer hangs under a later row of the turn: nothing to take back. */
+ const HOST_FOOTER_ELSEWHERE = { spaceAbove: 0 };
+
+-function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compact, durationMs, startedAt, usage, hostFooterBelow, takenBack }: {
++function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compact, durationMs, startedAt, usage, hostFooterBelow, takenBack, spaceBeforePrompt }: {
+   agentId: string;
+   /** The reply row's timestamp, which its split rows share. */
+   replyAt: number;
+@@ -1036,6 +1040,7 @@ function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compa
+    */
+   hostFooterBelow: boolean;
+   takenBack: number;
++  spaceBeforePrompt: boolean;
+ }) {
+   const agentName = useAgent(agentId, (agent) => agent.provider);
+   const workspaceId = useAgent(agentId, (agent) => agent.workspaceId);
+@@ -1049,6 +1054,7 @@ function CompletedReplyFooter({ agentId, replyAt, text, at, theme, tokens, compa
+   return <AssistantFooter translation={translation} text={text} at={at} agentName={agentName} modelId={modelId} modelName={model.modelName}
+     thinkingLabel={model.thinkingLabel}
+     durationMs={durationMs} startedAt={startedAt} usage={usage} tokens={tokens} compact={compact}
++    spaceBeforePrompt={spaceBeforePrompt}
+     hostFooter={hostDraws ? hostFooterBelow ? hostFooterSpace(takenBack) : HOST_FOOTER_ELSEWHERE : null} />;
+ }
+
+diff --git a/client/state/turn-duration.ts b/client/state/turn-duration.ts
+index ab9c82e37c18d733a77ad7e14082a5fbd64d0fb4..f53089c0afd8b89daf067e37e89fac9502f07291 100644
+--- a/client/state/turn-duration.ts
++++ b/client/state/turn-duration.ts
+@@ -103,6 +103,8 @@ export interface CompletedTurnFooter {
+    * 0.17.5+) hangs right under it rather than under a later row of the turn.
+    */
+   endsTurn: boolean;
++  /** 完成回合后的第一条可见消息是用户提问。 */
++  followedByPrompt?: true;
+ }
+
+ export interface TurnFooterOptions {
+@@ -166,9 +168,13 @@ export function completedTurnFooters(
+       startedAt = recorded ?? (firstAt < completedAt ? firstAt : NaN);
+     }
+     const duration = completedAt - startedAt;
++    let next = end + 1;
++    while (next < entries.length && dropped?.(entries[next]!)) next++;
+     result.push({ ...(turnId ? { turnId } : {}), at, text: reply.item.text, completedAt,
+       startedAt: Number.isFinite(duration) && duration >= 0 ? startedAt : null,
+-      durationMs: Number.isFinite(duration) && duration >= 0 ? duration : null, endsTurn: hostFooterUnderReply(entries, replyIndex, dropped) });
++      durationMs: Number.isFinite(duration) && duration >= 0 ? duration : null,
++      endsTurn: hostFooterUnderReply(entries, replyIndex, dropped),
++      ...(entries[next]?.item.type === "user_message" ? { followedByPrompt: true as const } : {}) });
+   };
+   for (let index = 1; index < entries.length; index++) {
+     if (startsTurn(entries[index - 1]!, entries[index]!, marks)) {
+diff --git a/client/state/turn-footers.ts b/client/state/turn-footers.ts
+index 7f9b0e09d482f6f150ca57ce89043a1ea201450b..23958c169230222460dc6d6203447fbd1e8222f2 100644
+--- a/client/state/turn-footers.ts
++++ b/client/state/turn-footers.ts
+@@ -242,7 +242,7 @@ export function createTurnFooterStore(source: () => Timeline, loadRecorded?: (si
+       const previous = get(footer.at, footer.text);
+       const value = previous?.completedAt === footer.completedAt && previous.startedAt === footer.startedAt &&
+         previous.durationMs === footer.durationMs && previous.turnId === footer.turnId && previous.endsTurn === footer.endsTurn &&
+-        previous.usage === footer.usage ? previous : footer;
++        previous.followedByPrompt === footer.followedByPrompt && previous.usage === footer.usage ? previous : footer;
+       let at = next.get(footer.at);
+       if (!at) next.set(footer.at, at = new Map());
+       at.set(footer.text, value);
+diff --git a/client/ui/element-image.ts b/client/ui/element-image.ts
+index 728f5c09cb3e2b292231e3ed97c8fdacb06685eb..bc1a748f28187b9222c26cf6ced6e534f4f482a9 100644
+--- a/client/ui/element-image.ts
++++ b/client/ui/element-image.ts
+@@ -51,9 +51,26 @@ export function imageScale(width: number, height: number, requested: number): nu
+  * promise, so the write starts inside the click's user activation and the
+  * rendering finishes after it.
+  */
+-export async function copyElementImage(element: HTMLElement, options: ImageOptions): Promise<void> {
++export function copyElementImage(element: HTMLElement, options: ImageOptions): Promise<void> {
++  return writeImagePng(() => renderElementPng(element, options));
++}
++
++export function copyImage(image: HTMLImageElement): Promise<void> {
++  return writeImagePng(async () => {
++    await image.decode();
++    const canvas = image.ownerDocument.createElement("canvas");
++    canvas.width = image.naturalWidth;
++    canvas.height = image.naturalHeight;
++    const context = canvas.getContext("2d");
++    if (!context) throw new Error("No 2D canvas");
++    context.drawImage(image, 0, 0);
++    return canvasPng(canvas);
++  });
++}
++
++async function writeImagePng(render: () => Promise<Blob>): Promise<void> {
+   if (!canCopyImage()) throw new Error("Image copy is unavailable");
+-  await navigator.clipboard.write([new ClipboardItem({ "image/png": renderElementPng(element, options) })]);
++  await navigator.clipboard.write([new ClipboardItem({ "image/png": render() })]);
+ }
+
+ export async function renderElementPng(element: HTMLElement, options: ImageOptions): Promise<Blob> {
+@@ -113,6 +130,10 @@ export async function renderElementPng(element: HTMLElement, options: ImageOptio
+   drawCardBacking(context, padding, width, height, radius, scale, options.background, options.dark === true);
+   context.drawImage(image, padding, padding, width, height);
+   if (outlined && edge) drawHairline(context, padding, width, height, radius, scale, edge);
++  return canvasPng(canvas);
++}
++
++function canvasPng(canvas: HTMLCanvasElement): Promise<Blob> {
+   return new Promise((resolve, reject) => {
+     canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error("The canvas gave no PNG"))), "image/png");
+   });
+diff --git a/client/ui/prose-text.tsx b/client/ui/prose-text.tsx
+index 076b22ed21629272b0c6071e22fb6b74cfebf766..85ee85db76ee5a3cf219822b4421143a30637e04 100644
+--- a/client/ui/prose-text.tsx
++++ b/client/ui/prose-text.tsx
+@@ -153,8 +153,8 @@ function fragments(children: ReactNode, run: Run): ReactNode[] {
+  * Inline runs inside it must be `ProseSpan`s: on iOS a plain `Text` nested in
+  * the native root is not part of its text and does not draw.
+  */
+-export function ProseText({ style, children, ...rest }: TextProps) {
+-  const native = nativeProse();
++export function ProseText({ style, children, inlineAttachments, ...rest }: TextProps & { inlineAttachments?: boolean }) {
++  const native = !inlineAttachments && nativeProse();
+   const run = useMemo<Run>(() => ({ style: fragmentStyle(null, style) }), [style]);
+   // UITextView starts on the system background, black in dark mode, and the
+   // root only repaints when its fill prop changes: give it one, as
+diff --git a/client/web.ts b/client/web.ts
+index 2ff7d30c..2b22cdee 100644
+--- a/client/web.ts
++++ b/client/web.ts
+@@ -7,9 +7,73 @@ import {
+ } from "./ui/preview-frame";
+ import { SELECTION_BAR_SELECTOR } from "./components/selection-actions";
+ import { DESKTOP_OVERLAY } from "./ui/tokens/motion";
+-import { radiusV2 } from "./components/theme-tokens";
++import { radiusV2, space } from "./components/theme-tokens";
+ import { hasActiveDetailsKeyboard } from "./details/keyboard";
+
++export function installEnhancedPromptStyles(): () => void {
++  if (Platform.OS !== "web" || typeof document === "undefined") return () => {};
++  const style = document.createElement("style");
++  style.dataset.betterPaseoPromptStyles = "true";
++  const prompt = '[data-testid="agent-chat-scroll"] [data-history-row-id] [data-testid="user-message"] > :first-child';
++  const footer = '[data-testid="user-message-trailing-row"]';
++  const settledFooter = `[data-testid="agent-chat-scroll"] [data-testid="user-message"][aria-busy="false"] > :first-child > ${footer}`;
++  // 宿主消息体位于操作栏之前。只有附件的消息没有操作栏。
++  const bubble = `${prompt} > :is(:last-child:not(${footer}), :has(+ ${footer}))`;
++  style.textContent = `
++    ${prompt} { max-width: min(35rem, 86%) !important; }
++    ${bubble} {
++      padding: ${space.lg}px !important;
++      border-radius: ${radiusV2.bubble}px ${radiusV2.bubbleTail}px ${radiusV2.bubble}px ${radiusV2.bubble}px !important;
++      background-color: var(--colors-surface2, color-mix(in srgb, var(--colors-foreground, #888) 12%, transparent)) !important;
++    }
++    ${prompt} > ${footer} { margin-top: ${space.xs}px !important; }
++    ${settledFooter} {
++      opacity: 1 !important;
++      pointer-events: auto !important;
++      height: auto !important;
++      min-height: 24px;
++      flex-wrap: wrap;
++    }
++    ${settledFooter} > :is(button, [role="button"]) { pointer-events: auto !important; }
++    ${footer} > [data-bp-prompt-usage] {
++      border: 0;
++      background: none;
++      color: var(--colors-foreground-muted, inherit);
++      cursor: pointer;
++      font: 12px/16px monospace;
++      padding: 0;
++    }
++    ${footer} > [data-bp-prompt-breakdown]:not([hidden]) {
++      flex-basis: 100%;
++      margin-top: ${space.xs}px;
++      font: 12px/20px monospace;
++      color: var(--colors-foreground-muted, inherit);
++    }
++    ${footer} > [data-bp-prompt-breakdown] > div {
++      display: flex;
++      justify-content: space-between;
++      gap: ${space.md}px;
++    }
++  `;
++  document.head.appendChild(style);
++  return () => style.remove();
++}
++
++export function installReplyFooterSpacing(): () => void {
++  if (Platform.OS !== "web" || typeof document === "undefined") return () => {};
++  const row = "[data-history-row-id]";
++  const reply = `${row}[data-history-row-id^="better-paseo/"]:has([data-bctlkind="assistant_message"])`;
++  const footer = `${row}:has([data-testid="turn-footer"])`;
++  const user = `${row}:has([data-testid="user-message"], [data-bctlkind="user_message"])`;
++  const style = document.createElement("style");
++  // 用户消息的内边距计入时间线行高，保留经过底栏占位的间距。
++  style.textContent = `
++    [data-testid="agent-chat-scroll"] :is(${reply}, ${reply} + ${footer}) + ${user} { padding-top: ${space.lg}px !important; }
++  `;
++  document.head.appendChild(style);
++  return () => style.remove();
++}
++
+ /** Device-only plugin preferences; these never pass through the daemon's settings API. */
+ export function readDevicePreference(key: string): string | null {
+   if (Platform.OS !== "web") throw new Error("Web device storage called on native");
+@@ -28,6 +92,15 @@ export function webLayoutWidth(node: unknown): number {
+   return Number.parseFloat(getComputedStyle(node as HTMLElement).width);
+ }
+
++export function timelineImageAtPoint(node: unknown, point: { x: number; y: number }): HTMLImageElement | null {
++  if (Platform.OS !== "web" || !node) return null;
++  const root = node as HTMLElement;
++  const hit = root.ownerDocument?.elementFromPoint(point.x, point.y);
++  const wrapper = hit?.closest('[data-testid="timeline-image-wrapper"]');
++  if (!wrapper || !root.contains(wrapper)) return null;
++  return wrapper.querySelector<HTMLImageElement>('[data-testid="timeline-image-frame"] img');
++}
++
+ /** Composite board navigation takes DOM focus off the previously clicked card. */
+ export function focusTaskBoard(node: unknown): void {
+   if (Platform.OS !== "web") return;
+diff --git a/index.client.tsx b/index.client.tsx
+index 407f95ef..87ce00ed 100644
+--- a/index.client.tsx
++++ b/index.client.tsx
+@@ -5,6 +5,8 @@ import { PluginUpdateIndicator } from "./client/plugin-update-indicator";
+ import { removeEmbeddedFonts, setEmbeddedFontLoader } from "./client/components/embed-fonts";
+ import { installChatFind } from "./client/components/chat-find";
+ import { installPointerFocusRing } from "./client/components/focus-ring";
++import { installEnhancedPromptStyles, installReplyFooterSpacing } from "./client/web";
++import { installNativePromptDetails } from "./client/components/native-prompt-details";
+ import { extractPromptImages } from "./client/prompt-images";
+ import { getEnhancerPreferences } from "./client/preferences";
+ import { followPreference } from "./client/state/follow-preference";
+@@ -70,6 +72,17 @@ export default function contribute(client: PluginClientContext) {
+   setMarkLoader((ids) => client.rpc(markBitmapsRpc, { ids }).then((result) => result.bitmaps));
+   // Paseo's Ctrl+F cannot reveal rows this plugin draws; this bar can.
+   const removeChatFind = followChat(installChatFind);
++  const removeReplyFooterSpacing = followChat(installReplyFooterSpacing);
++  const removeEnhancedPromptStyles = followPreference(
++    (preferences) => preferences.chatEnabled && preferences.enhancedUserBubble,
++    () => {
++      const preferences = getEnhancerPreferences();
++      if (!preferences.chatEnabled || !preferences.enhancedUserBubble) return () => {};
++      const removeStyles = installEnhancedPromptStyles();
++      const removeDetails = installNativePromptDetails(client);
++      return () => { removeDetails(); removeStyles(); };
++    },
++  );
+   // A clicked row, chip or button keeps no focus ring; Tab focus does.
+   const removeFocusRing = installPointerFocusRing();
+
+@@ -193,14 +206,14 @@ export default function contribute(client: PluginClientContext) {
+       query: { itemType: "user_message" },
+       transform({ item }) {
+         if (item.type !== "user_message") return undefined;
+-        // The host strips images while mapping the stream item, so an enhanced
+-        // bubble would silently swallow a pasted screenshot. The preference lets
+-        // the reader trade the bubble for the host's image previews.
+         if (!getEnhancerPreferences().enhancedUserBubble) return undefined;
++        // 附件状态未知时保留宿主气泡，以保留本地图片和文件预览。
++        const attachments = item as typeof item & { hasAttachments?: boolean; images?: unknown; attachments?: unknown };
++        const explicitlyEmpty = Array.isArray(attachments.images) && attachments.images.length === 0 &&
++          Array.isArray(attachments.attachments) && attachments.attachments.length === 0;
++        if (attachments.hasAttachments === true || (attachments.hasAttachments !== false && !explicitlyEmpty)) return undefined;
+         const images = extractPromptImages(item);
+-        // Replacing the item drops whatever this renderer does not carry, so a
+-        // message with an attachment it cannot show is left to the host.
+-        if (images.hasUnrenderable) return undefined;
++        if (images.hasUnrenderable || images.uris.length > 0) return undefined;
+         // Both message ids ride along so the renderer can mark the card with
+         // the id the chat outline scrolls to (see `prompt-anchor.ts`).
+         // Replacing the item leaves the outline nothing to find otherwise.
+@@ -212,7 +225,6 @@ export default function contribute(client: PluginClientContext) {
+               version: 1,
+               data: toJsonValue({
+                 text: item.text,
+-                ...(images.uris.length > 0 ? { images: images.uris } : {}),
+                 ...(item.messageId ? { messageId: item.messageId } : {}),
+                 ...(item.clientMessageId ? { clientMessageId: item.clientMessageId } : {}),
+               }),
+@@ -334,6 +346,8 @@ export default function contribute(client: PluginClientContext) {
+     setMarkLoader(null);
+     removeFocusRing();
+     removeChatFind();
++    removeReplyFooterSpacing();
++    removeEnhancedPromptStyles();
+     removeNotificationTransformer();
+     removeToolTransformer();
+     removeCompactionTransformer();
+diff --git a/index.server.ts b/index.server.ts
+index e467d831d7fadb93f3c702451363325bd96e3ca3..af9db7ba932732506ed0a4f3befe3e4d8798b182 100644
+--- a/index.server.ts
++++ b/index.server.ts
+@@ -3,6 +3,7 @@ import type { Stats } from "node:fs";
+ import { homedir } from "node:os";
+ import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+ import type { PluginServerContext } from "@getpaseo/plugin/server";
++import registerFormulaRendering from "./server/formula-support";
+ import { updateCheckRpc } from "./shared/update-check";
+ import { agentUpdatesRpc } from "./shared/agent-updates";
+ import { createAgentUpdateCheck } from "./server/agent-updates";
+@@ -421,5 +422,10 @@ export default function contribute(server: PluginServerContext) {
+
+   // The highlighter and its cache sit at module scope on purpose, shared by
+   // every contribution, so a single teardown must not dispose them.
+-  return () => { stopAutomaticUpdateCheck(); stopTasksServer(); };
++  const stopFormulaRendering = registerFormulaRendering(server);
++  return async () => {
++    stopAutomaticUpdateCheck();
++    stopTasksServer();
++    await stopFormulaRendering();
++  };
+ }
+diff --git a/test/unit/turn-footers.test.ts b/test/unit/turn-footers.test.ts
+index 974121929cb2349c2783d3897fa0fc104f3360ca..d6fe0c4cc8076f92d7ba128f3b5f7f30043e0f2a 100644
+--- a/test/unit/turn-footers.test.ts
++++ b/test/unit/turn-footers.test.ts
+@@ -24,8 +24,9 @@ function setup(initial = turns(), loadRecorded?: (since: number) => Promise<Reco
+
+ describe("completed turn footers", () => {
+   it("selects one final AI reply per completed turn", () => {
+-    expect(completedTurnFooters(turns(), false, null).map((row) => [row.text, row.startedAt, row.completedAt, row.durationMs]))
+-      .toEqual([["first", 1000, 3000, 2000], ["second", 4000, 5000, 1000]]);
++    expect(completedTurnFooters(turns(), false, null)
++      .map((row) => [row.text, row.startedAt, row.completedAt, row.durationMs, row.followedByPrompt === true]))
++      .toEqual([["first", 1000, 3000, 2000, true], ["second", 4000, 5000, 1000, false]]);
+   });
+
+   it("keeps previous footers while a new turn runs, including before its first item arrives", () => {
+@@ -357,6 +358,7 @@ describe("shared turn footer timeline", () => {
+     const second = store.get(5000, "second");
+     expect(first?.durationMs).toBe(2000);
+     expect(second?.durationMs).toBe(1000);
++    expect(second?.followedByPrompt).toBeUndefined();
+     expect(store.get(2000, "intermediate")).toBeNull();
+     expect(refetch).toHaveBeenCalledTimes(1);
+     expect(refetch).toHaveBeenCalledWith({ direction: "tail", projection: "projected", limit: 50 });
+@@ -366,7 +368,7 @@ describe("shared turn footer timeline", () => {
+     expect(store.get(3000, "first")).toBe(first);
+     await store.refresh();
+     expect(store.get(3000, "first")).toBe(first);
+-    expect(store.get(5000, "second")).toBe(second);
++    expect(store.get(5000, "second")).toEqual({ ...second, followedByPrompt: true });
+     expect(store.get(7000, "working")).toBeNull();
+     const count = refetch.mock.calls.length;
+     emit({ type: "timeline", provider: "codex", item: { type: "assistant_message", text: "chunk" } });
+diff --git a/client/assistant-transform.ts b/client/assistant-transform.ts
+index 102f40b1..7202b088 100644
+--- a/client/assistant-transform.ts
++++ b/client/assistant-transform.ts
+@@ -136,9 +136,10 @@ function historyRows(text: string): Array<{ text: string; listContinuation?: boo
+ /** Completed long replies use the host's existing row virtualization. */
+ export function assistantRows(text: string, phase: string) {
+   if (isAssistantPlaceholder(text)) return [];
+-  // Definitions and their references share a lexer context, as do system cards.
++  // 脚注、公式引用和系统卡片依赖整条回复的解析上下文。
+   const blocks = phase === "complete" && text.length > 16_384 &&
+-    !/^ {0,3}\[[^\]]+\]:/m.test(text) && !parseSystemEnvelope(text) && !isSystemErrorReply(text)
++    !/^ {0,3}\[[^\]]+\]:/m.test(text) && !(text.includes("\\label") && /\\(?:eqref|ref)\b/.test(text)) &&
++    !parseSystemEnvelope(text) && !isSystemErrorReply(text)
+     ? historyRows(text) : [{ text }];
+   const imagePaths = blocks.length > 1 ? [...replyImagePaths(text, true)] : [];
+   return blocks.map((block, index) => ({

@@ -1,13 +1,189 @@
+diff --git a/client/components/native-prompt-details.ts b/client/components/native-prompt-details.ts
+new file mode 100644
+index 00000000..fd05f599
+--- /dev/null
++++ b/client/components/native-prompt-details.ts
+@@ -0,0 +1,170 @@
++import { Platform } from "react-native";
++import type { PluginClientContext } from "@getpaseo/plugin/client";
++import { turnUsageRpc, type RecordedTurn } from "../../shared/turn-usage-rpc";
++import { formatTokens } from "./user-message";
++
++type Usage = NonNullable<RecordedTurn["usage"]>;
++const CHAT = '[data-testid="agent-chat-scroll"]';
++const FOOTER = '[data-testid="user-message"][aria-busy="false"] [data-testid="user-message-trailing-row"]';
++const TAB_PREFIX = "workspace-tab-agent_";
++const ACTIVE_TAB = `[data-testid^="${TAB_PREFIX}"][aria-selected="true"]`;
++
++function findAgent(chat: Element): string | undefined {
++  const pane = chat.closest('[data-testid="split-group-child"]');
++  const active = pane?.querySelector(ACTIVE_TAB) ??
++    (document.querySelectorAll(ACTIVE_TAB).length === 1 ? document.querySelector(ACTIVE_TAB) : null);
++  return active?.getAttribute("data-testid")?.slice(TAB_PREFIX.length) ??
++    window.location.pathname.match(/\/agent\/([^/]+)/)?.[1];
++}
++
++function observeUsage(client: PluginClientContext, agentId: string, changed: () => void) {
++  const timeline = client.paseo.agents.ref(agentId).timeline;
++  const live = new Map<string, Usage>();
++  let byMessage = new Map<string, Usage>();
++  let closed = false;
++  let refreshing = false;
++  let dirty = false;
++  let epoch = 0;
++
++  async function refresh() {
++    if (closed) return;
++    if (refreshing) { dirty = true; return; }
++    refreshing = true;
++    const generation = epoch;
++    try {
++      const page = await timeline.refetch({ direction: "tail", projection: "projected", limit: 80, wholeTurns: true });
++      const prompts = page.entries.filter(entry => entry.item.type === "user_message" && entry.turnId);
++      const since = Math.min(...prompts.map(entry => Date.parse(entry.timestamp)).filter(Number.isFinite));
++      const { turns } = Number.isFinite(since)
++        ? await client.rpc(turnUsageRpc, { agentId, since }).catch(() => ({ turns: [] }))
++        : { turns: [] };
++      if (closed || generation !== epoch) return;
++      const next = new Map<string, Usage>();
++      for (const { item, turnId, timestamp } of prompts) {
++        if (item.type !== "user_message" || !turnId) continue;
++        const at = Date.parse(timestamp);
++        const record = turns.find(turn => turn.turnId === turnId && turn.endedAt >= at &&
++          (turn.startedAt === undefined || Math.abs(turn.startedAt - at) <= 15_000));
++        const usage = live.get(turnId) ?? record?.usage;
++        if (!usage) continue;
++        for (const id of [item.messageId, item.clientMessageId]) if (id) next.set(id, usage);
++      }
++      byMessage = next;
++      changed();
++    } catch {
++      // 断线时保留已核对的用量，订阅恢复后刷新。
++    } finally {
++      refreshing = false;
++      if (dirty) { dirty = false; void refresh(); }
++    }
++  }
++
++  const unsubscribe = timeline.subscribe(({ event }) => {
++    if (event.type === "replacement") {
++      epoch++;
++      live.clear();
++      byMessage.clear();
++      changed();
++    }
++    if (event.type === "turn_completed" && event.turnId && event.usage) {
++      live.set(event.turnId, event.usage);
++      if (live.size > 80) live.delete(live.keys().next().value!);
++    }
++    if (event.type === "turn_completed" || event.type === "replacement" || event.type === "subscription_restored") {
++      void refresh();
++    }
++  });
++  void unsubscribe.ready.then(refresh, () => {});
++  return {
++    get: (id: string) => byMessage.get(id),
++    stop() { closed = true; unsubscribe(); },
++  };
++}
++
++function appendUsage(footer: Element, usage: Usage): () => void {
++  const button = document.createElement("button");
++  const breakdown = document.createElement("div");
++  button.type = "button";
++  button.dataset.bpPromptUsage = "true";
++  button.setAttribute("aria-expanded", "false");
++  button.textContent = usage.outputTokens === undefined ? "usage" : `${formatTokens(usage.outputTokens)} tokens`;
++  breakdown.dataset.bpPromptBreakdown = "true";
++  breakdown.hidden = true;
++  const figures = [
++    ["Input", usage.inputTokens],
++    ["Cached", usage.cachedInputTokens],
++    ["Output", usage.outputTokens],
++  ] as const;
++  for (const [label, count] of figures) {
++    if (count === undefined) continue;
++    const row = document.createElement("div");
++    const value = document.createElement("span");
++    value.textContent = formatTokens(count);
++    row.append(label, value);
++    breakdown.append(row);
++  }
++  button.addEventListener("click", () => {
++    breakdown.hidden = !breakdown.hidden;
++    button.setAttribute("aria-expanded", String(!breakdown.hidden));
++  });
++  footer.append(button, breakdown);
++  return () => { button.remove(); breakdown.remove(); };
++}
++
++export function installNativePromptDetails(client: PluginClientContext): () => void {
++  if (Platform.OS !== "web" || typeof document === "undefined") return () => {};
++  const agents = new Map<string, ReturnType<typeof observeUsage>>();
++  const displayed = new Map<Element, { key: string; remove: () => void }>();
++  let frame: number | undefined;
++
++  function scan() {
++    frame = undefined;
++    const active = new Set<string>();
++    const visible = new Set<Element>();
++    for (const chat of document.querySelectorAll(CHAT)) {
++      if (!chat.getClientRects().length) continue;
++      const agentId = findAgent(chat);
++      if (!agentId) continue;
++      active.add(agentId);
++      let agent = agents.get(agentId);
++      if (!agent) agents.set(agentId, agent = observeUsage(client, agentId, schedule));
++      for (const footer of chat.querySelectorAll(FOOTER)) {
++        const id = footer.closest("[data-message-id]")?.getAttribute("data-message-id");
++        const usage = id && agent.get(id);
++        if (!id || !usage ||
++          [usage.inputTokens, usage.cachedInputTokens, usage.outputTokens].every(value => value === undefined)) continue;
++        visible.add(footer);
++        const key = JSON.stringify([agentId, id, usage.inputTokens, usage.cachedInputTokens, usage.outputTokens]);
++        const existing = displayed.get(footer);
++        if (existing?.key === key && footer.querySelector("[data-bp-prompt-usage]")) continue;
++        existing?.remove();
++        displayed.set(footer, { key, remove: appendUsage(footer, usage) });
++      }
++    }
++    for (const [id, agent] of agents) {
++      if (active.has(id)) continue;
++      agent.stop();
++      agents.delete(id);
++    }
++    for (const [footer, record] of displayed) {
++      if (visible.has(footer)) continue;
++      record.remove();
++      displayed.delete(footer);
++    }
++  }
++
++  function schedule() {
++    if (frame === undefined) frame = window.requestAnimationFrame(scan);
++  }
++
++  const observer = new MutationObserver(schedule);
++  observer.observe(document.body, { childList: true, subtree: true, attributes: true,
++    attributeFilter: ["aria-selected", "aria-busy", "data-message-id"] });
++  schedule();
++  return () => {
++    observer.disconnect();
++    if (frame !== undefined) window.cancelAnimationFrame(frame);
++    for (const agent of agents.values()) agent.stop();
++    for (const record of displayed.values()) record.remove();
++  };
++}
 diff --git a/client/components/markdown/lex.ts b/client/components/markdown/lex.ts
-index 31d512b9..79dbe713 100644
+index 31d512b9..d06b627f 100644
 --- a/client/components/markdown/lex.ts
 +++ b/client/components/markdown/lex.ts
 @@ -10,11 +10,11 @@ import { Lexer, type MarkedOptions, type Token, type TokenizerThis } from "../..
  import { perfCount, perfOn } from "../../debug/perf";
  import { insightStart, insightTokenizer } from "./insight";
  import { codexBlockStart, codexBlockTokenizer, codexInlineStart, codexInlineTokenizer } from "./codex";
-+import { inlineMathStart, inlineMathTokenizer, protectMathTablePipes } from "./inline-math-token";
- 
++import { inlineMathStart, inlineMathTokenizer, isEscaped, protectMathTablePipes, recognizeBareMath } from "./inline-math-token";
+
  /**
 - * `$$ … $$` on its own lines: TeX shown as source (plan D6, no KaTeX). An
 - * unclosed run takes the rest of the input, like an unclosed fence, so a
@@ -17,30 +193,53 @@ index 31d512b9..79dbe713 100644
   */
  export interface MathToken {
    type: "math";
-@@ -25,14 +25,16 @@ export interface MathToken {
- 
- const MATH_CLOSED_RE = /^ {0,3}\$\$([\s\S]*?)\$\$[ \t]*(?:\n+|$)/;
- const MATH_OPEN_RE = /^ {0,3}\$\$([\s\S]*)$/;
+@@ -23,20 +23,32 @@ export interface MathToken {
+   closed: boolean;
+ }
+
+-const MATH_CLOSED_RE = /^ {0,3}\$\$([\s\S]*?)\$\$[ \t]*(?:\n+|$)/;
+-const MATH_OPEN_RE = /^ {0,3}\$\$([\s\S]*)$/;
 -const MATH_START_RE = /(?:^|\n) {0,3}\$\$/;
-+const BRACKET_MATH_CLOSED_RE = /^ {0,3}\\\[((?:[ \t]*\n[\s\S]*?|[^\n]*?))\\\][ \t]*(?:\n+|$)/;
-+const BRACKET_MATH_OPEN_RE = /^ {0,3}\\\[[ \t]*(?:\n([\s\S]*)|$)/;
-+const MATH_START_RE = /(?:^|\n) {0,3}(?:\$\$|\\\[(?=[ \t]*(?:\n|$)|[^\n]*\\\][ \t]*(?:\n|$)))/;
- 
++const MATH_ENVIRONMENT = String.raw`(?:equation|align|alignat|gather|multline|flalign|displaymath|[pbBvV]?matrix|smallmatrix|dcases|d?rcases)\*?|aligned(?:at)?|gathered|split|cases|array|CD|prooftree|empheq|numcases|subnumcases`;
++const MATH_OPEN = String.raw`(?:\$\$|\\\[(?=[ \t]*(?:\n|$)|[^\n]*\\\])|\\begin\{(${MATH_ENVIRONMENT})\})`;
++const MATH_OPEN_RE = new RegExp(String.raw`^ {0,3}${MATH_OPEN}`);
++const MATH_START_RE = new RegExp(String.raw`\n {0,3}${MATH_OPEN}`);
++const PARAGRAPH_BOUNDARY = /\n(?:[ \t]*\n|(?= {0,3}(?:#{1,6}[ \t]|[-+*][ \t]|\d+[.)][ \t]|>|\x60{3,}|~{3,})))/;
+
  function mathTokenizer(src: string): MathToken | undefined {
 -  const closed = MATH_CLOSED_RE.exec(src);
-+  const closed = MATH_CLOSED_RE.exec(src) ?? BRACKET_MATH_CLOSED_RE.exec(src);
-   if (closed !== null) {
-     return { type: "math", raw: closed[0], text: (closed[1] ?? "").trim(), closed: true };
+-  if (closed !== null) {
+-    return { type: "math", raw: closed[0], text: (closed[1] ?? "").trim(), closed: true };
+-  }
+   const open = MATH_OPEN_RE.exec(src);
+-  if (open !== null) {
+-    return { type: "math", raw: open[0], text: (open[1] ?? "").trim(), closed: false };
++  if (!open) return undefined;
++  const start = open[0].length;
++  const environment = open[1];
++  const closer = environment ? `\\end{${environment}}` : open[0].endsWith("$$") ? "$$" : "\\]";
++  let at = src.indexOf(closer, start);
++  while (at >= 0 && isEscaped(src, at)) at = src.indexOf(closer, at + closer.length);
++  if (at >= 0) {
++    const end = at + closer.length;
++    const whitespace = /^[ \t]*(?:\n+|$)/.exec(src.slice(end))?.[0] ?? "";
++    return {
++      type: "math", raw: src.slice(0, end) + whitespace,
++      text: (environment ? src.slice(0, end) : src.slice(start, at)).trim(), closed: true,
++    };
    }
--  const open = MATH_OPEN_RE.exec(src);
-+  const open = MATH_OPEN_RE.exec(src) ?? BRACKET_MATH_OPEN_RE.exec(src);
-   if (open !== null) {
-     return { type: "math", raw: open[0], text: (open[1] ?? "").trim(), closed: false };
-   }
-@@ -96,6 +98,47 @@ const LITERAL_OPTIONS: MarkedOptions = {
+-  return undefined;
++  // 开始符缺少配对时，后面的 Markdown 块继续单独解析。
++  const boundary = PARAGRAPH_BOUNDARY.exec(src.slice(start));
++  const end = boundary ? start + boundary.index : src.length;
++  return { type: "math", raw: src.slice(0, end), text: src.slice(start, end).trim(), closed: false };
+ }
+
+ /** Where a math block could interrupt a paragraph, so the paragraph stops there. */
+@@ -96,6 +108,46 @@ const LITERAL_OPTIONS: MarkedOptions = {
    },
  };
- 
+
 +function withMathTables(options: MarkedOptions): MarkedOptions {
 +  // Marked initializes its default tokenizer on the options on construction.
 +  const tokenizer = new Lexer(options).options.tokenizer!;
@@ -49,11 +248,10 @@ index 31d512b9..79dbe713 100644
 +    const candidate = this.rules.block.table.exec(src);
 +    if (!candidate || !this.rules.other.tableDelimiter.test(candidate[2]!)) return undefined;
 +    const raw = candidate[0];
-+    if (!raw.includes("$") && !raw.includes("\\(")) return markedTable.call(this, src);
++    if (!/\$|\\[([]/.test(raw)) return markedTable.call(this, src);
 +
-+    const columns = candidate[2]!.replace(this.rules.other.tableAlignChars, "").split("|").length;
 +    const protectedSource = raw.split("\n").map((line, index) =>
-+      index === 1 ? line : protectMathTablePipes(line, columns)).join("\n");
++      index === 1 ? line : protectMathTablePipes(line)).join("\n");
 +    if (protectedSource !== raw) {
 +      const table = markedTable.call(this, protectedSource);
 +      if (table) {
@@ -85,7 +283,7 @@ index 31d512b9..79dbe713 100644
  /** Block-level tokens only: what the splitter needs, without inline work. */
  export function lexBlockTokens(markdown: string, codex = true): Token[] {
    return new Lexer(codex ? LEXER_OPTIONS : LITERAL_OPTIONS).blockTokens(markdown);
-@@ -119,9 +162,11 @@ const tails = new Map<string, Token[]>();
+@@ -119,9 +171,11 @@ const tails = new Map<string, Token[]>();
   * treat the result as read-only: it is shared by every block with this
   * source. `open` marks the tail of a reply that is still streaming.
   */
@@ -100,11 +298,35 @@ index 31d512b9..79dbe713 100644
    const hit = lru.get(key);
    if (hit !== undefined) {
      // Re-inserting moves the key to the young end of the insertion order.
+@@ -134,6 +188,7 @@ export function lexBlock(raw: string, open = false, codex = true): Token[] {
+     const tail = tails.get(key);
+     if (tail !== undefined) return tail;
+     const tokens: Token[] = Lexer.lex(raw, options);
++    if (inlineMath) recognizeBareMath(tokens);
+     tails.set(key, tokens);
+     if (tails.size > TAIL_LIMIT) {
+       const oldest = tails.keys().next().value;
+@@ -142,6 +197,7 @@ export function lexBlock(raw: string, open = false, codex = true): Token[] {
+     return tokens;
+   }
+   const tokens: Token[] = Lexer.lex(raw, options);
++  if (inlineMath) recognizeBareMath(tokens);
+   lru.set(key, tokens);
+   while (lru.size > LRU_LIMIT) {
+     const oldest = lru.keys().next().value;
 diff --git a/client/components/markdown/markdown-view.tsx b/client/components/markdown/markdown-view.tsx
-index a2a7b4fb..02e2e54a 100644
+index a2a7b4fb..124073b4 100644
 --- a/client/components/markdown/markdown-view.tsx
 +++ b/client/components/markdown/markdown-view.tsx
-@@ -45,6 +45,8 @@ export interface MarkdownViewProps {
+@@ -7,6 +7,7 @@ import { surfaceProps } from "../view-props";
+ import { perfOn, probeMarkdown } from "../../debug/perf";
+ import { createBlockCache, splitBlocks, type BlockCache } from "./blocks";
+ import { blockKind, lexBlock, warmLexer } from "./lex";
++import { collectMathLabels } from "./inline-math-token";
+ import { repairTail } from "./repair";
+ import type { RenderContext } from "./render/context";
+ import { useLinkServices } from "../use-link-card";
+@@ -45,6 +46,8 @@ export interface MarkdownViewProps {
     * and its open code fence is not sent for highlighting yet.
     */
    streaming?: boolean;
@@ -113,7 +335,7 @@ index a2a7b4fb..02e2e54a 100644
    /** Compact only: fenced code starts folded to a one-line summary. */
    collapseCode?: boolean;
    /** `layout.compact`: the touch layout's wider block gap. */
-@@ -103,6 +105,7 @@ export function MarkdownView({
+@@ -103,6 +106,7 @@ export function MarkdownView({
    tokens: given,
    variant,
    streaming = false,
@@ -121,7 +343,7 @@ index a2a7b4fb..02e2e54a 100644
    collapseCode = false,
    compact = false,
    quiet = false,
-@@ -139,7 +142,7 @@ export function MarkdownView({
+@@ -139,7 +143,7 @@ export function MarkdownView({
        const last = result.blocks.length - 1;
        const kinds = result.blocks.map((raw, index) => ({
          kind: blockKind(
@@ -130,41 +352,45 @@ index a2a7b4fb..02e2e54a 100644
          ),
        }));
        // A tail the repair held back entirely (a lone `#` or `-`) draws
-@@ -148,7 +151,7 @@ export function MarkdownView({
+@@ -148,7 +152,7 @@ export function MarkdownView({
        return kinds;
      });
      return result;
 -  }, [text, cache, streaming, instance, codexDirectives]);
 +  }, [text, cache, streaming, instance, codexDirectives, renderMath]);
- 
+
    // Sizes follow the host's content size (S7 §2.3); the metrics object is
    // cached per input, so the context — and every finished block — stays put
-@@ -165,6 +168,7 @@ export function MarkdownView({
+@@ -165,6 +169,10 @@ export function MarkdownView({
    const plainProse = Platform.OS === "ios" && (streaming || renderText !== undefined);
    // Read once per reply and handed to its links: a link holds no hooks of its own.
    const links = useLinkServices(tokens);
 +  const displayMath = renderMath && !streaming;
++  const formulaLabels = useMemo(() => displayMath && /\\(?:eqref|ref)\b/.test(text) && text.includes("\\label") && text.includes("\\tag")
++    ? collectMathLabels(lexBlock(text, false, codexDirectives, true)) : undefined,
++  [displayMath, text, codexDirectives]);
    const context = useMemo<RenderContext>(
      () => ({
        styles,
-@@ -175,12 +179,14 @@ export function MarkdownView({
+@@ -175,12 +183,15 @@ export function MarkdownView({
        plainProse,
        codexDirectives,
        blockSelection,
 +      displayMath,
 +      inlineMath: renderMath,
++      formulaLabels,
        onRevealPath,
        imagePaths,
        renderText,
        links,
      }),
 -    [styles, tokens, metrics, variant, collapseCode, plainProse, codexDirectives, blockSelection, onRevealPath, imagePaths, renderText, links],
-+    [styles, tokens, metrics, variant, collapseCode, plainProse, displayMath, renderMath, codexDirectives, blockSelection, onRevealPath, imagePaths, renderText, links],
++    [styles, tokens, metrics, variant, collapseCode, plainProse, displayMath, renderMath, formulaLabels, codexDirectives, blockSelection, onRevealPath, imagePaths, renderText, links],
    );
- 
+
    // A streamed chunk changes the tail and leaves every block before it as it
 diff --git a/client/components/markdown/render/blocks.tsx b/client/components/markdown/render/blocks.tsx
-index e52ea058..a3844ac0 100644
+index e52ea058..f1d4b038 100644
 --- a/client/components/markdown/render/blocks.tsx
 +++ b/client/components/markdown/render/blocks.tsx
 @@ -9,6 +9,8 @@ import { lexBlock } from "../lex";
@@ -172,13 +398,13 @@ index e52ea058..a3844ac0 100644
  import { CodexFileGroup } from "./codex-cards";
  import { CodeBlock } from "./code-block";
 +import { DisplayMath } from "./display-math";
-+import { codeLanguage, fenceClosed } from "./text";
++import { isMathFence } from "../inline-math-token";
  import type { RenderContext } from "./context";
  import { codeSurface } from "../../host-font-escape";
  import { contentTextProps, contentTextStyle } from "../../../ui/content-text";
-@@ -147,8 +149,10 @@ function renderBlock(
+@@ -147,10 +149,12 @@ function renderBlock(
    }
- 
+
    if (generic.type === "math") {
 -    // TeX source on the code face (plan D6): readable, and copyable as TeX.
      const math = generic as unknown as MathToken;
@@ -186,28 +412,32 @@ index e52ea058..a3844ac0 100644
 +      return <DisplayMath key={key} tex={math.text} context={context} />;
 +    }
      return (
-       <MarkdownProse key={key} context={context} {...(codeSurface as object)} style={styles.plain} text={math.text} />
+-      <MarkdownProse key={key} context={context} {...(codeSurface as object)} style={styles.plain} text={math.text} />
++      <MarkdownProse key={key} context={context} {...(codeSurface as object)} style={styles.plain} text={math.raw.trimEnd()} />
      );
+   }
+
 @@ -218,6 +222,9 @@ function renderBlock(
        return <QuoteBlock key={key} token={token} context={context} prefix={key} options={options} />;
- 
+
      case "code":
-+      if (context.displayMath && codeLanguage(token.lang).toLowerCase() === "math" && fenceClosed(token.raw) && token.text.trim()) {
++      if (context.displayMath && isMathFence(token.lang, token.raw) && token.text.trim()) {
 +        return <DisplayMath key={key} tex={token.text} context={context} />;
 +      }
        return <CodeBlock key={key} token={token} context={context} open={options.open} />;
- 
+
      case "hr":
 diff --git a/client/components/markdown/render/context.ts b/client/components/markdown/render/context.ts
-index b8bdce2c..207f2e9a 100644
+index b8bdce2c..3256e3d3 100644
 --- a/client/components/markdown/render/context.ts
 +++ b/client/components/markdown/render/context.ts
-@@ -30,6 +30,10 @@ export interface RenderContext {
+@@ -30,6 +30,11 @@ export interface RenderContext {
     */
    links?: LinkServices;
    imagePaths?: readonly string[];
 +  displayMath?: boolean;
 +  inlineMath?: boolean;
++  formulaLabels?: ReadonlyMap<string, string>;
 +  mathFontSize?: number;
 +  mathMaxWidth?: number;
    /** Press on a path in the prose; absent: `PathText` falls back to its context. */
@@ -673,17 +903,66 @@ index af54b0e2..049642d1 100644
    // UITextView starts on the system background, black in dark mode, and the
    // root only repaints when its fill prop changes: give it one, as
 diff --git a/client/web.ts b/client/web.ts
-index 6657db6..3912932 100644
+index 6657db69..db29bb95 100644
 --- a/client/web.ts
 +++ b/client/web.ts
-@@ -7,9 +7,24 @@ import {
+@@ -7,9 +7,73 @@ import {
  } from "./ui/preview-frame";
  import { SELECTION_BAR_SELECTOR } from "./components/selection-actions";
  import { DESKTOP_OVERLAY } from "./ui/tokens/motion";
 -import { radiusV2 } from "./components/theme-tokens";
 +import { radiusV2, space } from "./components/theme-tokens";
  import { hasActiveDetailsKeyboard } from "./details/keyboard";
- 
+
++export function installEnhancedPromptStyles(): () => void {
++  if (Platform.OS !== "web" || typeof document === "undefined") return () => {};
++  const style = document.createElement("style");
++  style.dataset.betterPaseoPromptStyles = "true";
++  const prompt = '[data-testid="agent-chat-scroll"] [data-history-row-id] [data-testid="user-message"] > :first-child';
++  const footer = '[data-testid="user-message-trailing-row"]';
++  const settledFooter = `[data-testid="agent-chat-scroll"] [data-testid="user-message"][aria-busy="false"] > :first-child > ${footer}`;
++  // 宿主消息体位于操作栏之前。只有附件的消息没有操作栏。
++  const bubble = `${prompt} > :is(:last-child:not(${footer}), :has(+ ${footer}))`;
++  style.textContent = `
++    ${prompt} { max-width: min(35rem, 86%) !important; }
++    ${bubble} {
++      padding: ${space.lg}px !important;
++      border-radius: ${radiusV2.bubble}px ${radiusV2.bubbleTail}px ${radiusV2.bubble}px ${radiusV2.bubble}px !important;
++      background-color: var(--colors-surface2, color-mix(in srgb, var(--colors-foreground, #888) 12%, transparent)) !important;
++    }
++    ${prompt} > ${footer} { margin-top: ${space.xs}px !important; }
++    ${settledFooter} {
++      opacity: 1 !important;
++      pointer-events: auto !important;
++      height: auto !important;
++      min-height: 24px;
++      flex-wrap: wrap;
++    }
++    ${settledFooter} > :is(button, [role="button"]) { pointer-events: auto !important; }
++    ${footer} > [data-bp-prompt-usage] {
++      border: 0;
++      background: none;
++      color: var(--colors-foreground-muted, inherit);
++      cursor: pointer;
++      font: 12px/16px monospace;
++      padding: 0;
++    }
++    ${footer} > [data-bp-prompt-breakdown]:not([hidden]) {
++      flex-basis: 100%;
++      margin-top: ${space.xs}px;
++      font: 12px/20px monospace;
++      color: var(--colors-foreground-muted, inherit);
++    }
++    ${footer} > [data-bp-prompt-breakdown] > div {
++      display: flex;
++      justify-content: space-between;
++      gap: ${space.md}px;
++    }
++  `;
++  document.head.appendChild(style);
++  return () => style.remove();
++}
++
 +export function installReplyFooterSpacing(): () => void {
 +  if (Platform.OS !== "web" || typeof document === "undefined") return () => {};
 +  const row = "[data-history-row-id]";
@@ -702,7 +981,7 @@ index 6657db6..3912932 100644
  /** Device-only plugin preferences; these never pass through the daemon's settings API. */
  export function readDevicePreference(key: string): string | null {
    if (Platform.OS !== "web") throw new Error("Web device storage called on native");
-@@ -28,6 +43,15 @@ export function webLayoutWidth(node: unknown): number {
+@@ -28,6 +92,15 @@ export function webLayoutWidth(node: unknown): number {
    return Number.parseFloat(getComputedStyle(node as HTMLElement).width);
  }
 
@@ -719,26 +998,37 @@ index 6657db6..3912932 100644
  export function focusTaskBoard(node: unknown): void {
    if (Platform.OS !== "web") return;
 diff --git a/index.client.tsx b/index.client.tsx
-index 414025cf..b31bca8f 100644
+index 414025cf..9df8f18f 100644
 --- a/index.client.tsx
 +++ b/index.client.tsx
-@@ -5,6 +5,7 @@ import { PluginUpdateIndicator } from "./client/plugin-update-indicator";
+@@ -5,6 +5,8 @@ import { PluginUpdateIndicator } from "./client/plugin-update-indicator";
  import { removeEmbeddedFonts, setEmbeddedFontLoader } from "./client/components/embed-fonts";
  import { installChatFind } from "./client/components/chat-find";
  import { installPointerFocusRing } from "./client/components/focus-ring";
-+import { installReplyFooterSpacing } from "./client/web";
++import { installEnhancedPromptStyles, installReplyFooterSpacing } from "./client/web";
++import { installNativePromptDetails } from "./client/components/native-prompt-details";
  import { extractPromptImages } from "./client/prompt-images";
  import { getEnhancerPreferences } from "./client/preferences";
  import { followPreference } from "./client/state/follow-preference";
-@@ -70,6 +71,7 @@ export default function contribute(client: PluginClientContext) {
+@@ -70,6 +72,17 @@ export default function contribute(client: PluginClientContext) {
    setMarkLoader((ids) => client.rpc(markBitmapsRpc, { ids }).then((result) => result.bitmaps));
    // Paseo's Ctrl+F cannot reveal rows this plugin draws; this bar can.
    const removeChatFind = followChat(installChatFind);
 +  const removeReplyFooterSpacing = followChat(installReplyFooterSpacing);
++  const removeEnhancedPromptStyles = followPreference(
++    (preferences) => preferences.chatEnabled && preferences.enhancedUserBubble,
++    () => {
++      const preferences = getEnhancerPreferences();
++      if (!preferences.chatEnabled || !preferences.enhancedUserBubble) return () => {};
++      const removeStyles = installEnhancedPromptStyles();
++      const removeDetails = installNativePromptDetails(client);
++      return () => { removeDetails(); removeStyles(); };
++    },
++  );
    // A clicked row, chip or button keeps no focus ring; Tab focus does.
    const removeFocusRing = installPointerFocusRing();
- 
-@@ -193,14 +195,13 @@ export default function contribute(client: PluginClientContext) {
+
+@@ -193,14 +206,14 @@ export default function contribute(client: PluginClientContext) {
        query: { itemType: "user_message" },
        transform({ item }) {
          if (item.type !== "user_message") return undefined;
@@ -746,10 +1036,11 @@ index 414025cf..b31bca8f 100644
 -        // bubble would silently swallow a pasted screenshot. The preference lets
 -        // the reader trade the bubble for the host's image previews.
          if (!getEnhancerPreferences().enhancedUserBubble) return undefined;
-+        // Paseo 0.18 的转换输入省略附件。只有宿主明确提供空附件列表时才替换消息。
-+        const attachments = item as typeof item & { images?: unknown; attachments?: unknown };
-+        if (!Array.isArray(attachments.images) || attachments.images.length > 0 ||
-+          !Array.isArray(attachments.attachments) || attachments.attachments.length > 0) return undefined;
++        // 附件状态未知时保留宿主气泡，以保留本地图片和文件预览。
++        const attachments = item as typeof item & { hasAttachments?: boolean; images?: unknown; attachments?: unknown };
++        const explicitlyEmpty = Array.isArray(attachments.images) && attachments.images.length === 0 &&
++          Array.isArray(attachments.attachments) && attachments.attachments.length === 0;
++        if (attachments.hasAttachments === true || (attachments.hasAttachments !== false && !explicitlyEmpty)) return undefined;
          const images = extractPromptImages(item);
 -        // Replacing the item drops whatever this renderer does not carry, so a
 -        // message with an attachment it cannot show is left to the host.
@@ -758,7 +1049,7 @@ index 414025cf..b31bca8f 100644
          // Both message ids ride along so the renderer can mark the card with
          // the id the chat outline scrolls to (see `prompt-anchor.ts`).
          // Replacing the item leaves the outline nothing to find otherwise.
-@@ -212,7 +213,6 @@ export default function contribute(client: PluginClientContext) {
+@@ -212,7 +225,6 @@ export default function contribute(client: PluginClientContext) {
                version: 1,
                data: toJsonValue({
                  text: item.text,
@@ -766,11 +1057,12 @@ index 414025cf..b31bca8f 100644
                  ...(item.messageId ? { messageId: item.messageId } : {}),
                  ...(item.clientMessageId ? { clientMessageId: item.clientMessageId } : {}),
                }),
-@@ -335,6 +335,7 @@ export default function contribute(client: PluginClientContext) {
+@@ -335,6 +347,8 @@ export default function contribute(client: PluginClientContext) {
      setMarkLoader(null);
      removeFocusRing();
      removeChatFind();
 +    removeReplyFooterSpacing();
++    removeEnhancedPromptStyles();
      removeNotificationTransformer();
      removeToolTransformer();
      removeCompactionTransformer();
@@ -830,3 +1122,20 @@ index 97412192..d6fe0c4c 100644
      expect(store.get(7000, "working")).toBeNull();
      const count = refetch.mock.calls.length;
      emit({ type: "timeline", provider: "codex", item: { type: "assistant_message", text: "chunk" } });
+diff --git a/client/assistant-transform.ts b/client/assistant-transform.ts
+index 102f40b1..7202b088 100644
+--- a/client/assistant-transform.ts
++++ b/client/assistant-transform.ts
+@@ -136,9 +136,10 @@ function historyRows(text: string): Array<{ text: string; listContinuation?: boo
+ /** Completed long replies use the host's existing row virtualization. */
+ export function assistantRows(text: string, phase: string) {
+   if (isAssistantPlaceholder(text)) return [];
+-  // Definitions and their references share a lexer context, as do system cards.
++  // 脚注、公式引用和系统卡片依赖整条回复的解析上下文。
+   const blocks = phase === "complete" && text.length > 16_384 &&
+-    !/^ {0,3}\[[^\]]+\]:/m.test(text) && !parseSystemEnvelope(text) && !isSystemErrorReply(text)
++    !/^ {0,3}\[[^\]]+\]:/m.test(text) && !(text.includes("\\label") && /\\(?:eqref|ref)\b/.test(text)) &&
++    !parseSystemEnvelope(text) && !isSystemErrorReply(text)
+     ? historyRows(text) : [{ text }];
+   const imagePaths = blocks.length > 1 ? [...replyImagePaths(text, true)] : [];
+   return blocks.map((block, index) => ({
