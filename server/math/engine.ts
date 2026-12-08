@@ -4,6 +4,7 @@ import { mathjax } from "@mathjax/src/js/mathjax.js";
 import type TexError from "@mathjax/src/js/input/tex/TexError.js";
 import { TeX } from "@mathjax/src/js/input/tex.js";
 import { SVG } from "@mathjax/src/js/output/svg.js";
+import { DefaultFont } from "@mathjax/src/js/output/svg/DefaultFont.js";
 import type { SvgWrapper } from "@mathjax/src/js/output/svg/Wrapper.js";
 import { SvgMtable } from "@mathjax/src/js/output/svg/Wrappers/mtable.js";
 import type { LiteDocument } from "@mathjax/src/js/adaptors/lite/Document.js";
@@ -24,6 +25,19 @@ import "@mathjax/src/js/input/tex/extpfeil/ExtpfeilConfiguration.js";
 import "@mathjax/src/js/input/tex/gensymb/GensymbConfiguration.js";
 import "@mathjax/src/js/input/tex/textmacros/TextMacrosConfiguration.js";
 import "@mathjax/src/js/input/tex/physics/PhysicsConfiguration.js";
+import "@mathjax/src/js/input/tex/mhchem/MhchemConfiguration.js";
+import "@mathjax/src/js/input/tex/color/ColorConfiguration.js";
+import "@mathjax/src/js/input/tex/bbm/BbmConfiguration.js";
+import "@mathjax/src/js/input/tex/bboldx/BboldxConfiguration.js";
+import "@mathjax/src/js/input/tex/dsfont/DsfontConfiguration.js";
+import "@mathjax/src/js/input/tex/bussproofs/BussproofsConfiguration.js";
+import "@mathjax/src/js/input/tex/empheq/EmpheqConfiguration.js";
+import "@mathjax/src/js/input/tex/textcomp/TextcompConfiguration.js";
+import "@mathjax/src/js/input/tex/units/UnitsConfiguration.js";
+import { MathJaxBbmFontExtension } from "@mathjax/mathjax-bbm-font-extension/js/svg.js";
+import { MathJaxBboldxFontExtension } from "@mathjax/mathjax-bboldx-font-extension/js/svg.js";
+import { MathJaxDsfontFontExtension } from "@mathjax/mathjax-dsfont-font-extension/js/svg.js";
+import { MathJaxMhchemFontExtension } from "@mathjax/mathjax-mhchem-font-extension/js/svg.js";
 import { create as openFont } from "fontkit";
 import type { RenderErrorCode } from "../../shared/math-rpc";
 import { cjkBase64 } from "./generated/cjk";
@@ -32,7 +46,12 @@ import { fontRanges } from "./generated/font-ranges";
 const extensions = [
   "base", "ams", "amscd", "boldsymbol", "mathtools", "cases", "cancel", "centernot",
   "braket", "upgreek", "extpfeil", "gensymb", "textmacros", "physics",
+  "mhchem", "color", "bbm", "bboldx", "dsfont", "bussproofs", "empheq", "textcomp", "units",
 ];
+
+// 直接注册随包发布的字形，排版时无需启动 MathJax 组件加载器。
+for (const font of [MathJaxBbmFontExtension, MathJaxBboldxFontExtension, MathJaxDsfontFontExtension, MathJaxMhchemFontExtension])
+  DefaultFont.addExtension(font);
 
 mathjax.asyncLoad = async specifier => {
   const load = fontRanges.get(specifier);

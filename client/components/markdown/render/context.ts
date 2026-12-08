@@ -32,6 +32,7 @@ export interface RenderContext {
   imagePaths?: readonly string[];
   displayMath?: boolean;
   inlineMath?: boolean;
+  formulaLabels?: ReadonlyMap<string, string>;
   mathFontSize?: number;
   mathMaxWidth?: number;
   /** Press on a path in the prose; absent: `PathText` falls back to its context. */

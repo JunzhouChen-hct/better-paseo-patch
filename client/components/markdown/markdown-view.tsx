@@ -7,6 +7,7 @@ import { surfaceProps } from "../view-props";
 import { perfOn, probeMarkdown } from "../../debug/perf";
 import { createBlockCache, splitBlocks, type BlockCache } from "./blocks";
 import { blockKind, lexBlock, warmLexer } from "./lex";
+import { collectMathLabels } from "./inline-math-token";
 import { repairTail } from "./repair";
 import type { RenderContext } from "./render/context";
 import { useLinkServices } from "../use-link-card";
@@ -169,6 +170,9 @@ export function MarkdownView({
   // Read once per reply and handed to its links: a link holds no hooks of its own.
   const links = useLinkServices(tokens);
   const displayMath = renderMath && !streaming;
+  const formulaLabels = useMemo(() => displayMath && /\\(?:eqref|ref)\b/.test(text) && text.includes("\\label") && text.includes("\\tag")
+    ? collectMathLabels(lexBlock(text, false, codexDirectives, true)) : undefined,
+  [displayMath, text, codexDirectives]);
   const context = useMemo<RenderContext>(
     () => ({
       styles,
@@ -181,12 +185,13 @@ export function MarkdownView({
       blockSelection,
       displayMath,
       inlineMath: renderMath,
+      formulaLabels,
       onRevealPath,
       imagePaths,
       renderText,
       links,
     }),
-    [styles, tokens, metrics, variant, collapseCode, plainProse, displayMath, renderMath, codexDirectives, blockSelection, onRevealPath, imagePaths, renderText, links],
+    [styles, tokens, metrics, variant, collapseCode, plainProse, displayMath, renderMath, formulaLabels, codexDirectives, blockSelection, onRevealPath, imagePaths, renderText, links],
   );
 
   // A streamed chunk changes the tail and leaves every block before it as it

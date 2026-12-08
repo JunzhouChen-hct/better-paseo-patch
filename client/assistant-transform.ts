@@ -136,9 +136,10 @@ function historyRows(text: string): Array<{ text: string; listContinuation?: boo
 /** Completed long replies use the host's existing row virtualization. */
 export function assistantRows(text: string, phase: string) {
   if (isAssistantPlaceholder(text)) return [];
-  // Definitions and their references share a lexer context, as do system cards.
+  // 脚注、公式引用和系统卡片依赖整条回复的解析上下文。
   const blocks = phase === "complete" && text.length > 16_384 &&
-    !/^ {0,3}\[[^\]]+\]:/m.test(text) && !parseSystemEnvelope(text) && !isSystemErrorReply(text)
+    !/^ {0,3}\[[^\]]+\]:/m.test(text) && !(text.includes("\\label") && /\\(?:eqref|ref)\b/.test(text)) &&
+    !parseSystemEnvelope(text) && !isSystemErrorReply(text)
     ? historyRows(text) : [{ text }];
   const imagePaths = blocks.length > 1 ? [...replyImagePaths(text, true)] : [];
   return blocks.map((block, index) => ({

@@ -3,6 +3,7 @@ import { Image, Pressable, Text, View } from "react-native";
 import { CopyButton } from "../../../ui/copy-button";
 import { HScroll } from "../../../ui/h-scroll";
 import { codeSurface } from "../../host-font-escape";
+import { resolveMathReferences } from "../inline-math-token";
 import type { RenderContext } from "./context";
 import { MarkdownProse } from "./prose";
 import { useFormula } from "./use-formula";
@@ -11,7 +12,7 @@ export function DisplayMath({ tex, context }: { tex: string; context: RenderCont
   const { tokens, metrics, styles } = context;
   const [showSource, setShowSource] = useState(false);
   const [failedUri, setFailedUri] = useState<string>();
-  const formula = useFormula(tex, tokens, metrics.bodySize * 1.1, true, !showSource);
+  const formula = useFormula(resolveMathReferences(tex, context.formulaLabels), tokens, metrics.bodySize * 1.1, true, !showSource);
   const { imageScale } = formula;
   const image = formula.image?.uri !== failedUri ? formula.image : undefined;
   const error = formula.image && !image ? "Could not load the rendered formula" : formula.error;

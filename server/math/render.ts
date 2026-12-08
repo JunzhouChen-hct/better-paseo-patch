@@ -4,8 +4,9 @@ import { liteAdaptor } from "@mathjax/src/js/adaptors/liteAdaptor.js";
 import { RegisterHTMLHandler } from "@mathjax/src/js/handlers/html.js";
 import { initWasm, Resvg } from "@resvg/resvg-wasm";
 import { LocalSvg, RenderFailure, createTeX } from "./engine";
+import { normalizeQuantities } from "./quantities";
 import { wasmBase64 } from "./generated/wasm";
-import { renderInput, renderOutput, type RenderErrorCode, type RenderInput, type RenderOutput } from "../../shared/math-rpc";
+import { MAX_FORMULA_HEIGHT, MAX_FORMULA_WIDTH, renderInput, renderOutput, type RenderErrorCode, type RenderInput, type RenderOutput } from "../../shared/math-rpc";
 
 let wasmReady: Promise<void> | undefined;
 function initialize() {
@@ -51,6 +52,7 @@ export function createMathRenderer({ maxEntries = 128, maxBytes = 8_000_000 } = 
 
   async function typeset(input: RenderInput) {
     validateComplexity(input.tex);
+    const tex = normalizeQuantities(input.tex);
     await initialize();
     if (disposed) return stopped();
 
@@ -59,7 +61,7 @@ export function createMathRenderer({ maxEntries = 128, maxBytes = 8_000_000 } = 
       InputJax: createTeX(),
       OutputJax: new LocalSvg({ fontCache: "none", linebreaks: { inline: false } }),
     });
-    const node = await document.convertPromise(input.tex, {
+    const node = await document.convertPromise(tex, {
       display: input.display, em: input.fontSize, ex: input.fontSize / 2, containerWidth: 1200,
     });
     if (disposed) return stopped();
@@ -81,10 +83,15 @@ export function createMathRenderer({ maxEntries = 128, maxBytes = 8_000_000 } = 
       throw new RenderFailure("invalid-tex", "Formula has no measurable layout");
     const [boxX = 0, boxY = 0, boxWidth = 0, boxHeight = 0] = box;
     const pad = 2000 / input.fontSize;
-    const depth = Math.max(0, boxY + boxHeight) * input.fontSize / 1000 + 2;
-    const width = Math.ceil(boxWidth * input.fontSize / 1000 + 4);
-    const height = Math.ceil(boxHeight * input.fontSize / 1000 + 4);
-    if (width <= 4 || height <= 4 || width > 2400 || height > 800 || width * height * input.scale ** 2 > 4_000_000)
+    const naturalWidth = boxWidth * input.fontSize / 1000 + 4;
+    const naturalHeight = boxHeight * input.fontSize / 1000 + 4;
+    if (naturalWidth <= 4 || naturalHeight <= 4)
+      throw new RenderFailure("invalid-tex", "Formula has no measurable layout");
+    const fit = Math.min(1, MAX_FORMULA_WIDTH / naturalWidth, MAX_FORMULA_HEIGHT / naturalHeight);
+    const width = Math.min(MAX_FORMULA_WIDTH, Math.ceil(naturalWidth * fit));
+    const height = Math.min(MAX_FORMULA_HEIGHT, Math.ceil(naturalHeight * fit));
+    const depth = Math.min(height, (Math.max(0, boxY + boxHeight) * input.fontSize / 1000 + 2) * fit);
+    if (width < 1 || height < 1)
       throw new RenderFailure("limit", "Formula exceeds the image dimensions limit");
     adaptor.setAttribute(svg, "viewBox", [boxX - pad, boxY - pad, boxWidth + 2 * pad, boxHeight + 2 * pad].join(" "));
     adaptor.setAttribute(svg, "width", width);
@@ -98,7 +105,9 @@ export function createMathRenderer({ maxEntries = 128, maxBytes = 8_000_000 } = 
     const xml = adaptor.outerHTML(svg).replaceAll("currentColor", input.color);
     if (xml.length > 1_000_000) throw new RenderFailure("limit", "Formula exceeds the vector size limit");
 
-    const raster = new Resvg(xml, { fitTo: { mode: "zoom", value: input.scale }, font: { loadSystemFonts: false } });
+    // 宽公式保持可滚动的显示尺寸，栅格分辨率受像素预算限制。
+    const zoom = Math.min(input.scale, MAX_FORMULA_WIDTH / width, Math.sqrt(3_980_000 / (width * height)));
+    const raster = new Resvg(xml, { fitTo: { mode: "zoom", value: zoom }, font: { loadSystemFonts: false } });
     try {
       const image = raster.render();
       try {

@@ -2,6 +2,8 @@ import { defineRpc } from "@getpaseo/plugin";
 import { z } from "zod";
 
 export const MAX_TEX = 4096;
+export const MAX_FORMULA_WIDTH = 8192;
+export const MAX_FORMULA_HEIGHT = 1600;
 export const renderInput = z.object({
   tex: z.string().trim().min(1).max(MAX_TEX),
   color: z.string().regex(/^#[0-9a-f]{6}$/i),
@@ -16,10 +18,10 @@ export const renderOutput = z.discriminatedUnion("ok", [
   z.object({
     ok: z.literal(true),
     uri: z.string().max(1_400_000).startsWith("data:image/png;base64,"),
-    width: z.number().positive().max(2400),
-    height: z.number().positive().max(800),
+    width: z.number().positive().max(MAX_FORMULA_WIDTH),
+    height: z.number().positive().max(MAX_FORMULA_HEIGHT),
     // Pixels of the image below the text baseline, for inline alignment.
-    depth: z.number().min(0).max(800),
+    depth: z.number().min(0).max(MAX_FORMULA_HEIGHT),
   }),
   z.object({ ok: z.literal(false), code: renderErrorCode, reason: z.string().max(200) }),
 ]);

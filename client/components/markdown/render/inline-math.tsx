@@ -1,15 +1,23 @@
 import React, { useState } from "react";
 import { Image, Platform, Text, View } from "react-native";
-import type { InlineMathToken } from "../inline-math-token";
+import { Modal } from "@getpaseo/plugin/client/ui";
+import { HScroll } from "../../../ui/h-scroll";
+import { resolveMathReferences, type InlineMathToken } from "../inline-math-token";
 import type { RenderContext } from "./context";
 import { useFormula } from "./use-formula";
 
 export function InlineMath({ token, context }: { token: InlineMathToken; context: RenderContext }) {
   const [source, setSource] = useState(false);
+  const [preview, setPreview] = useState(false);
   const [failedUri, setFailedUri] = useState<string>();
-  const { image, imageScale, viewportWidth } = useFormula(token.text, context.tokens,
+  const { image, imageScale, viewportWidth, error } = useFormula(resolveMathReferences(token.text, context.formulaLabels), context.tokens,
     context.mathFontSize ?? context.metrics.bodySize, false, !source);
-  if (!image || image.uri === failedUri) return token.raw;
+  if (!image || image.uri === failedUri) {
+    const reason = error ?? (image ? "Could not load the rendered formula" : undefined);
+    if (!reason) return token.raw;
+    if (Platform.OS === "web") return <span data-testid="better-paseo-inline-math-error" title={reason}>{token.raw}</span>;
+    return <Text testID="better-paseo-inline-math-error" accessibilityLabel={`${token.raw}. ${reason}`}>{token.raw}</Text>;
+  }
 
   const availableWidth = context.mathMaxWidth ?? Math.max(1, viewportWidth - 48);
   const imageWidth = image.width * imageScale;
@@ -53,12 +61,25 @@ export function InlineMath({ token, context }: { token: InlineMathToken; context
   }
 
   const scale = width / image.width;
-  if (scale < imageScale * 0.6) return token.raw;
-  return <Text accessibilityRole="button" accessibilityLabel={token.text} onPress={toggle}>
-    {source ? token.raw : <View style={{ width: image.width * scale, height: image.height * scale,
-      transform: [{ translateY: image.depth * scale }] }}>
-      <Image source={{ uri: image.uri }} accessible={false} resizeMode="contain"
-        style={{ width: "100%", height: "100%" }} onError={() => setFailedUri(image.uri)} />
-    </View>}
-  </Text>;
+  const wide = imageWidth > availableWidth;
+  return <>
+    <Text accessibilityRole="button" accessibilityLabel={token.text} onPress={wide ? () => setPreview(true) : toggle}>
+      {source && !wide ? token.raw : <View style={{ width, height: image.height * scale,
+        transform: [{ translateY: image.depth * scale }] }}>
+        <Image source={{ uri: image.uri }} accessible={false} resizeMode="contain"
+          style={{ width: "100%", height: "100%" }} onError={() => setFailedUri(image.uri)} />
+      </View>}
+    </Text>
+    {wide && preview && <Modal title="Formula" open onOpenChange={setPreview}>
+      <Modal.Content scrollable={false}>
+        {source ? <Text selectable style={{ color: context.tokens.foreground }}>{token.raw}</Text> :
+          <HScroll tokens={context.tokens}>
+            <Image source={{ uri: image.uri }} accessibilityLabel={token.text} resizeMode="contain"
+              style={{ width: imageWidth, height: imageHeight }} />
+          </HScroll>}
+        <Text accessibilityRole="button" onPress={toggle}
+          style={{ color: context.tokens.foreground, paddingVertical: 12 }}>{source ? "Show formula" : "Show LaTeX"}</Text>
+      </Modal.Content>
+    </Modal>}
+  </>;
 }

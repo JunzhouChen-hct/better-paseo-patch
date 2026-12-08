@@ -10,7 +10,7 @@ import { Lexer, type MarkedOptions, type Token, type TokenizerThis } from "../..
 import { perfCount, perfOn } from "../../debug/perf";
 import { insightStart, insightTokenizer } from "./insight";
 import { codexBlockStart, codexBlockTokenizer, codexInlineStart, codexInlineTokenizer } from "./codex";
-import { inlineMathStart, inlineMathTokenizer, protectMathTablePipes } from "./inline-math-token";
+import { inlineMathStart, inlineMathTokenizer, isEscaped, protectMathTablePipes, recognizeBareMath } from "./inline-math-token";
 
 /**
  * Display math stays together while streaming, including before the closing
@@ -23,29 +23,39 @@ export interface MathToken {
   closed: boolean;
 }
 
-const MATH_CLOSED_RE = /^ {0,3}\$\$([\s\S]*?)\$\$[ \t]*(?:\n+|$)/;
-const MATH_OPEN_RE = /^ {0,3}\$\$([\s\S]*)$/;
-const BRACKET_MATH_CLOSED_RE = /^ {0,3}\\\[((?:[ \t]*\n[\s\S]*?|[^\n]*?))\\\][ \t]*(?:\n+|$)/;
-const BRACKET_MATH_OPEN_RE = /^ {0,3}\\\[[ \t]*(?:\n([\s\S]*)|$)/;
-const MATH_START_RE = /(?:^|\n) {0,3}(?:\$\$|\\\[(?=[ \t]*(?:\n|$)|[^\n]*\\\][ \t]*(?:\n|$)))/;
+const MATH_ENVIRONMENT = String.raw`(?:equation|align|alignat|gather|multline|flalign|displaymath|[pbBvV]?matrix|smallmatrix|dcases|d?rcases)\*?|aligned(?:at)?|gathered|split|cases|array|CD|prooftree|empheq|numcases|subnumcases`;
+const MATH_OPEN = String.raw`(?:\$\$|\\\[(?=[ \t]*(?:\n|$)|[^\n]*\\\])|\\begin\{(${MATH_ENVIRONMENT})\})`;
+const MATH_OPEN_RE = new RegExp(String.raw`^ {0,3}${MATH_OPEN}`);
+const MATH_START_RE = new RegExp(String.raw`\n {0,3}${MATH_OPEN}`);
+const PARAGRAPH_BOUNDARY = /\n(?:[ \t]*\n|(?= {0,3}(?:#{1,6}[ \t]|[-+*][ \t]|\d+[.)][ \t]|>|\x60{3,}|~{3,})))/;
 
 function mathTokenizer(src: string): MathToken | undefined {
-  const closed = MATH_CLOSED_RE.exec(src) ?? BRACKET_MATH_CLOSED_RE.exec(src);
-  if (closed !== null) {
-    return { type: "math", raw: closed[0], text: (closed[1] ?? "").trim(), closed: true };
+  const open = MATH_OPEN_RE.exec(src);
+  if (!open) return undefined;
+  const start = open[0].length;
+  const environment = open[1];
+  const closer = environment ? `\\end{${environment}}` : open[0].endsWith("$$") ? "$$" : "\\]";
+  let at = src.indexOf(closer, start);
+  while (at >= 0 && isEscaped(src, at)) at = src.indexOf(closer, at + closer.length);
+  if (at >= 0) {
+    const end = at + closer.length;
+    const whitespace = /^[ \t]*(?:\n+|$)/.exec(src.slice(end))?.[0] ?? "";
+    return {
+      type: "math", raw: src.slice(0, end) + whitespace,
+      text: (environment ? src.slice(0, end) : src.slice(start, at)).trim(), closed: true,
+    };
   }
-  const open = MATH_OPEN_RE.exec(src) ?? BRACKET_MATH_OPEN_RE.exec(src);
-  if (open !== null) {
-    return { type: "math", raw: open[0], text: (open[1] ?? "").trim(), closed: false };
-  }
-  return undefined;
+  // 开始符缺少配对时，后面的 Markdown 块继续单独解析。
+  const boundary = PARAGRAPH_BOUNDARY.exec(src.slice(start));
+  const end = boundary ? start + boundary.index : src.length;
+  return { type: "math", raw: src.slice(0, end), text: src.slice(start, end).trim(), closed: false };
 }
 
 /** Where a math block could interrupt a paragraph, so the paragraph stops there. */
 function mathStart(src: string): number | undefined {
   const match = MATH_START_RE.exec(src);
   if (match === null) return undefined;
-  return match[0].startsWith("\n") ? match.index + 1 : match.index;
+  return match.index + 1;
 }
 
 const BARE_URL_START = /^(?:(?:https?|ftp):\/\/|www\.)/i;
@@ -106,11 +116,10 @@ function withMathTables(options: MarkedOptions): MarkedOptions {
     const candidate = this.rules.block.table.exec(src);
     if (!candidate || !this.rules.other.tableDelimiter.test(candidate[2]!)) return undefined;
     const raw = candidate[0];
-    if (!raw.includes("$") && !raw.includes("\\(")) return markedTable.call(this, src);
+    if (!/\$|\\[([]/.test(raw)) return markedTable.call(this, src);
 
-    const columns = candidate[2]!.replace(this.rules.other.tableAlignChars, "").split("|").length;
     const protectedSource = raw.split("\n").map((line, index) =>
-      index === 1 ? line : protectMathTablePipes(line, columns)).join("\n");
+      index === 1 ? line : protectMathTablePipes(line)).join("\n");
     if (protectedSource !== raw) {
       const table = markedTable.call(this, protectedSource);
       if (table) {
@@ -179,6 +188,7 @@ export function lexBlock(raw: string, open = false, codex = true, inlineMath = f
     const tail = tails.get(key);
     if (tail !== undefined) return tail;
     const tokens: Token[] = Lexer.lex(raw, options);
+    if (inlineMath) recognizeBareMath(tokens);
     tails.set(key, tokens);
     if (tails.size > TAIL_LIMIT) {
       const oldest = tails.keys().next().value;
@@ -187,6 +197,7 @@ export function lexBlock(raw: string, open = false, codex = true, inlineMath = f
     return tokens;
   }
   const tokens: Token[] = Lexer.lex(raw, options);
+  if (inlineMath) recognizeBareMath(tokens);
   lru.set(key, tokens);
   while (lru.size > LRU_LIMIT) {
     const oldest = lru.keys().next().value;

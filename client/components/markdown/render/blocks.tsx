@@ -10,7 +10,7 @@ import { CodexBlock } from "./codex-block";
 import { CodexFileGroup } from "./codex-cards";
 import { CodeBlock } from "./code-block";
 import { DisplayMath } from "./display-math";
-import { codeLanguage, fenceClosed } from "./text";
+import { isMathFence } from "../inline-math-token";
 import type { RenderContext } from "./context";
 import { codeSurface } from "../../host-font-escape";
 import { contentTextProps, contentTextStyle } from "../../../ui/content-text";
@@ -154,7 +154,7 @@ function renderBlock(
       return <DisplayMath key={key} tex={math.text} context={context} />;
     }
     return (
-      <MarkdownProse key={key} context={context} {...(codeSurface as object)} style={styles.plain} text={math.text} />
+      <MarkdownProse key={key} context={context} {...(codeSurface as object)} style={styles.plain} text={math.raw.trimEnd()} />
     );
   }
 
@@ -222,7 +222,7 @@ function renderBlock(
       return <QuoteBlock key={key} token={token} context={context} prefix={key} options={options} />;
 
     case "code":
-      if (context.displayMath && codeLanguage(token.lang).toLowerCase() === "math" && fenceClosed(token.raw) && token.text.trim()) {
+      if (context.displayMath && isMathFence(token.lang, token.raw) && token.text.trim()) {
         return <DisplayMath key={key} tex={token.text} context={context} />;
       }
       return <CodeBlock key={key} token={token} context={context} open={options.open} />;
