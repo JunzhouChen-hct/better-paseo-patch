@@ -175,7 +175,7 @@ index 00000000..fd05f599
 +  };
 +}
 diff --git a/client/components/markdown/lex.ts b/client/components/markdown/lex.ts
-index 31d512b9..d06b627f 100644
+index 31d512b9..e4df8ee0 100644
 --- a/client/components/markdown/lex.ts
 +++ b/client/components/markdown/lex.ts
 @@ -10,11 +10,11 @@ import { Lexer, type MarkedOptions, type Token, type TokenizerThis } from "../..
@@ -236,7 +236,7 @@ index 31d512b9..d06b627f 100644
  }
 
  /** Where a math block could interrupt a paragraph, so the paragraph stops there. */
-@@ -96,6 +108,46 @@ const LITERAL_OPTIONS: MarkedOptions = {
+@@ -96,6 +108,45 @@ const LITERAL_OPTIONS: MarkedOptions = {
    },
  };
 
@@ -248,10 +248,9 @@ index 31d512b9..d06b627f 100644
 +    const candidate = this.rules.block.table.exec(src);
 +    if (!candidate || !this.rules.other.tableDelimiter.test(candidate[2]!)) return undefined;
 +    const raw = candidate[0];
-+    if (!/\$|\\[([]/.test(raw)) return markedTable.call(this, src);
-+
++    const columns = candidate[2]!.trim().replace(/^\||\|$/g, "").split("|").length;
 +    const protectedSource = raw.split("\n").map((line, index) =>
-+      index === 1 ? line : protectMathTablePipes(line)).join("\n");
++      index === 1 ? line : protectMathTablePipes(line, columns)).join("\n");
 +    if (protectedSource !== raw) {
 +      const table = markedTable.call(this, protectedSource);
 +      if (table) {
@@ -283,7 +282,7 @@ index 31d512b9..d06b627f 100644
  /** Block-level tokens only: what the splitter needs, without inline work. */
  export function lexBlockTokens(markdown: string, codex = true): Token[] {
    return new Lexer(codex ? LEXER_OPTIONS : LITERAL_OPTIONS).blockTokens(markdown);
-@@ -119,9 +171,11 @@ const tails = new Map<string, Token[]>();
+@@ -119,9 +170,11 @@ const tails = new Map<string, Token[]>();
   * treat the result as read-only: it is shared by every block with this
   * source. `open` marks the tail of a reply that is still streaming.
   */
@@ -298,7 +297,7 @@ index 31d512b9..d06b627f 100644
    const hit = lru.get(key);
    if (hit !== undefined) {
      // Re-inserting moves the key to the young end of the insertion order.
-@@ -134,6 +188,7 @@ export function lexBlock(raw: string, open = false, codex = true): Token[] {
+@@ -134,6 +187,7 @@ export function lexBlock(raw: string, open = false, codex = true): Token[] {
      const tail = tails.get(key);
      if (tail !== undefined) return tail;
      const tokens: Token[] = Lexer.lex(raw, options);
@@ -306,7 +305,7 @@ index 31d512b9..d06b627f 100644
      tails.set(key, tokens);
      if (tails.size > TAIL_LIMIT) {
        const oldest = tails.keys().next().value;
-@@ -142,6 +197,7 @@ export function lexBlock(raw: string, open = false, codex = true): Token[] {
+@@ -142,6 +196,7 @@ export function lexBlock(raw: string, open = false, codex = true): Token[] {
      return tokens;
    }
    const tokens: Token[] = Lexer.lex(raw, options);
