@@ -116,10 +116,9 @@ function withMathTables(options: MarkedOptions): MarkedOptions {
     const candidate = this.rules.block.table.exec(src);
     if (!candidate || !this.rules.other.tableDelimiter.test(candidate[2]!)) return undefined;
     const raw = candidate[0];
-    if (!/\$|\\[([]/.test(raw)) return markedTable.call(this, src);
-
+    const columns = candidate[2]!.trim().replace(/^\||\|$/g, "").split("|").length;
     const protectedSource = raw.split("\n").map((line, index) =>
-      index === 1 ? line : protectMathTablePipes(line)).join("\n");
+      index === 1 ? line : protectMathTablePipes(line, columns)).join("\n");
     if (protectedSource !== raw) {
       const table = markedTable.call(this, protectedSource);
       if (table) {

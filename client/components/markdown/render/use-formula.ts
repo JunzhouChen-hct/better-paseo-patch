@@ -3,6 +3,7 @@ import { useRpc } from "@getpaseo/plugin/client";
 import { useQuery } from "@tanstack/react-query";
 import { renderInput, renderMath } from "../../../../shared/math-rpc";
 import type { ExtendedThemeTokens } from "../../theme-tokens";
+import { normalizeMathNotation } from "../inline-math-token";
 import { enqueueRender } from "./math-queue";
 
 class RendererBusy extends Error {}
@@ -16,7 +17,7 @@ export function useFormula(tex: string, tokens: ExtendedThemeTokens, size: numbe
     : tokens.isDark ? "#ffffff" : "#000000";
   const targetSize = Math.round(size * fontScale);
   const input = {
-    tex, color, display,
+    tex: normalizeMathNotation(tex), color, display,
     fontSize: Math.max(12, Math.min(28, targetSize)),
     scale: Math.max(1, Math.min(3, Math.ceil(scale))),
   };
