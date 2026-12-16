@@ -38,6 +38,7 @@ const SKIPPED_PATHS = [/^package-lock\.json$/, /(^|\/)package-lock\.json$/, /^li
 /** Media belongs in the private media repository; only runtime assets may be committed. */
 const MEDIA_FILE = /\.(png|jpe?g|gif|webp|heic|bmp|tiff?|mp4|mov|webm|m4v|mkv|gif|pdf|ips|trace|zip|tgz|gz)$/i;
 const ALLOWED_MEDIA = /^assets\//;
+const PATCH_BUNDLE = /^better-paseo-patch\/prebuilt\/files\/[0-9a-f]{64}\.gz$/;
 
 const SECRET_RULES = [
   ["anthropic-key", /\bsk-ant-[A-Za-z0-9_-]{20,}/],
@@ -149,7 +150,7 @@ export function diffFindings(diff, where, { terms = [] } = {}) {
 /** Media files a change adds outside `assets/`. */
 export function mediaFindings(addedFiles, where) {
   return addedFiles
-    .filter((file) => MEDIA_FILE.test(file) && !ALLOWED_MEDIA.test(file))
+    .filter((file) => MEDIA_FILE.test(file) && !ALLOWED_MEDIA.test(file) && !PATCH_BUNDLE.test(file))
     .map((file) => ({ where: `${where}${file}`, line: 0, rule: "media-file" }));
 }
 

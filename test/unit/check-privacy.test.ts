@@ -108,6 +108,21 @@ describe("privacy check inputs", () => {
     ]);
   });
 
+  it("only allows content-addressed patch bundles in their release directory", () => {
+    const hash = "a".repeat(64);
+    const invalid = "g".repeat(64);
+    expect(mediaFindings([
+      `better-paseo-patch/prebuilt/files/${hash}.gz`,
+      `better-paseo-patch/prebuilt/files/${invalid}.gz`,
+      `better-paseo-patch/prebuilt/files/${hash}.png`,
+      `docs/${hash}.gz`,
+    ], "")).toEqual([
+      { where: `better-paseo-patch/prebuilt/files/${invalid}.gz`, line: 0, rule: "media-file" },
+      { where: `better-paseo-patch/prebuilt/files/${hash}.png`, line: 0, rule: "media-file" },
+      { where: `docs/${hash}.gz`, line: 0, rule: "media-file" },
+    ]);
+  });
+
   it("turns pre-push refs into the ranges that leave the machine", () => {
     const zero = "0".repeat(40);
     const stdin = [
