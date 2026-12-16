@@ -247,7 +247,9 @@ function readBareMath(source: string, start: number): InlineMathToken | undefine
   const tail = source.slice(start + length);
   if (INVALID_TAIL.test(tail) || (/\d$/.test(raw) && DIGIT_GROUP.test(tail)) || NUMERIC_RATIO.test(raw)) return undefined;
   if (ASCII_IDENTIFIER.test(raw) || COMPOUND_IDENTIFIER.test(raw)) return undefined;
-  if (isPathLike(raw) && !RELATION_SIGNAL.test(raw)) return undefined;
+  const relativePath = /^[\p{L}\p{Nd}_.@+~-]+(?:\/[\p{L}\p{Nd}_.@+~-]+)+$/u.test(raw) &&
+    /[\p{L}\p{Nd}_]{2,}/u.test(raw);
+  if ((isPathLike(raw) || relativePath) && !RELATION_SIGNAL.test(raw)) return undefined;
   const words = ASCII_WORD_RELATION.exec(raw);
   if (words && words[1]!.length > 1 && words[2]!.length > 1 && !/^[A-Z]+[ \t]*=[ \t]*[A-Z]+$/.test(raw)) return undefined;
   if (!SIGNAL.test(raw) && !DISTINCT_MATH.test(raw) && !SIMPLE_ARITHMETIC.test(raw)) return undefined;
