@@ -117,7 +117,18 @@ async function compilePatch(directory, release, work, formulas) {
   const packageJson = JSON.parse(await readFile(path.join(work, "package.json"), "utf8"));
   if (packageJson.version !== release.version) throw new Error(`Better Paseo ${release.version} 版本与提交不匹配。`);
   execFileSync("git", ["apply", patchPath(release)], { cwd: work });
-  await symlink(path.join(root, "node_modules"), path.join(work, "node_modules"), "dir");
+  const modules = path.join(root, "node_modules");
+  const localModules = path.join(work, "node_modules");
+  const manager = JSON.parse(await readFile(path.join(root, "package.json"), "utf8"));
+  if (packageJson.devDependencies["@getpaseo/plugin"] === manager.devDependencies["@getpaseo/plugin"]) {
+    await symlink(modules, localModules, "dir");
+  } else {
+    // 宿主 SDK 类型跨版本不兼容，按官方锁文件安装，公式依赖仍由补丁提供。
+    execFileSync("npm", ["ci", "--ignore-scripts", "--prefer-offline", "--no-audit", "--no-fund"], { cwd: work, stdio: "inherit" });
+    for (const name of ["@mathjax", "@resvg", "fontkit", "@types/fontkit"]) {
+      await symlink(path.join(modules, name), path.join(localModules, name), "dir");
+    }
+  }
   for (const name of mathClient) await cp(path.join(formulas, name), path.join(work, name));
   const generated = path.join(formulas, mathGenerated);
   await cp(path.join(formulas, mathServer), path.join(work, mathServer), {

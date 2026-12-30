@@ -1,4 +1,7 @@
 [
+  { "version": "1.11.0", "revision": "b60318aa5ea42ea1aba217c3b61bd06d20f2df7b" },
+  { "version": "1.10.1", "revision": "3df55d6945aadc08146c0481cf17399538f63ffe" },
+  { "version": "1.10.0", "revision": "ebab67f1b2031d642a9cbc0616a3daa2fd027dfd" },
   { "version": "1.9.0", "revision": "e67ea3fd403801cae20b6fe844edae0707ef8762" },
   { "version": "1.8.3", "revision": "6ce8e6bdffe4b8ae7e1c90691a4137f98e834c87" },
   { "version": "1.8.2", "revision": "e98d089023e317dd5ead918c02d6fee210eb44eb" },
